@@ -365,13 +365,16 @@ pub struct ServeArgs {
         env = "GROK_AGENT_ALLOW_NON_LOOPBACK"
     )]
     pub allow_non_loopback: bool,
-    /// Override minimum secret length (default: 12 loopback / 32 non-loopback).
+    /// Raise minimum secret length above the bind policy floor
+    /// (12 loopback / 32 non-loopback). Cannot weaken the floor.
     #[arg(long = "min-secret-len", env = "GROK_AGENT_MIN_SECRET_LEN")]
     pub min_secret_len: Option<usize>,
     /// Print the full master secret and `?server-key=` WebSocket URL once.
     ///
-    /// Default startup banner redacts the secret; pass this only on a trusted
-    /// terminal when you need the raw token for a client.
+    /// User-supplied secrets are redacted in the startup banner by default.
+    /// Auto-generated secrets are always printed once (there is no other way
+    /// to recover them). Pass this when you need the raw token for a client
+    /// and the secret came from `--secret` / `GROK_AGENT_SECRET`.
     #[arg(long = "show-secret")]
     pub show_secret: bool,
     /// Remote agent URL for proxy mode
@@ -382,17 +385,21 @@ pub struct ServeArgs {
     pub headless: HeadlessArgs,
 }
 impl ServeArgs {
+    /// True when the operator supplied `--secret` / `GROK_AGENT_SECRET`.
+    pub fn secret_is_user_supplied(&self) -> bool {
+        self.secret.is_some()
+    }
+
     /// Get the secret, generating a random one if not provided.
     ///
-    /// Auto-generated length follows bind policy: 12 chars on loopback (local
-    /// dev), 32 chars on non-loopback (after `--allow-non-loopback`).
+    /// Auto-generated length is `max(bind_floor, min_secret_len)`:
+    /// 12 loopback / 32 non-loopback, raised when `--min-secret-len` is larger.
     pub fn get_secret(&self) -> String {
         self.secret.clone().unwrap_or_else(|| {
-            let len = if self.bind.ip().is_loopback() {
-                12
-            } else {
-                32
-            };
+            let len = xai_grok_shell::agent::effective_min_secret_len(
+                self.bind,
+                self.min_secret_len,
+            );
             generate_random_key(len)
         })
     }

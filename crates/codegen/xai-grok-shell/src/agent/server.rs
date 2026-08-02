@@ -74,10 +74,12 @@ pub struct ServerConfig {
     /// Without this, non-loopback binds are refused at startup. Non-loopback
     /// still requires a strong secret ([`MIN_SECRET_LEN_NON_LOOPBACK`]).
     pub allow_non_loopback: bool,
-    /// Optional override for the minimum secret length policy.
+    /// Optional raise for the minimum secret length policy.
     ///
-    /// When `None`, defaults are: [`MIN_SECRET_LEN_LOOPBACK`] on loopback and
-    /// [`MIN_SECRET_LEN_NON_LOOPBACK`] on non-loopback.
+    /// When `None`, the bind policy floor applies ([`MIN_SECRET_LEN_LOOPBACK`] or
+    /// [`MIN_SECRET_LEN_NON_LOOPBACK`]). When `Some(n)`, the effective minimum is
+    /// `max(floor, n)` — the override **cannot** weaken below the floor (non-loopback
+    /// stays ≥ 32).
     pub min_secret_len: Option<usize>,
 }
 
@@ -100,17 +102,29 @@ pub enum BindSecretPolicyError {
     },
 }
 
+/// Policy floor for secret length given the bind address (before optional raise).
+///
+/// Loopback → [`MIN_SECRET_LEN_LOOPBACK`]; non-loopback → [`MIN_SECRET_LEN_NON_LOOPBACK`].
+pub fn policy_secret_len_floor(bind: SocketAddr) -> usize {
+    if bind.ip().is_loopback() {
+        MIN_SECRET_LEN_LOOPBACK
+    } else {
+        MIN_SECRET_LEN_NON_LOOPBACK
+    }
+}
+
+/// Effective minimum secret length: `max(policy_floor, override.unwrap_or(0))`.
+///
+/// The override can only **raise** the floor; it cannot weaken non-loopback below 32
+/// or loopback below 12.
+pub fn effective_min_secret_len(bind: SocketAddr, min_secret_len: Option<usize>) -> usize {
+    policy_secret_len_floor(bind).max(min_secret_len.unwrap_or(0))
+}
+
 impl ServerConfig {
-    /// Effective minimum secret length for this bind (policy + optional override).
+    /// Effective minimum secret length for this bind (floor + optional raise).
     pub fn effective_min_secret_len(&self) -> usize {
-        if let Some(n) = self.min_secret_len {
-            return n;
-        }
-        if self.bind_addr.ip().is_loopback() {
-            MIN_SECRET_LEN_LOOPBACK
-        } else {
-            MIN_SECRET_LEN_NON_LOOPBACK
-        }
+        effective_min_secret_len(self.bind_addr, self.min_secret_len)
     }
 
     /// Validate non-loopback policy and secret strength before accepting connections.
@@ -961,7 +975,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_bind_honors_min_secret_len_override() {
+    fn validate_bind_honors_min_secret_len_raise() {
+        // Override may raise the loopback floor (12 → 20).
         let cfg = ServerConfig {
             bind_addr: "127.0.0.1:2419".parse().unwrap(),
             secret: "abcdefghijkl".to_string(), // 12 chars
@@ -972,6 +987,32 @@ mod tests {
             cfg.validate_bind_and_secret(),
             Err(BindSecretPolicyError::SecretTooShort { min: 20, .. })
         ));
+    }
+
+    #[test]
+    fn min_secret_len_cannot_weaken_non_loopback_floor() {
+        // Override below 32 must not allow a weak non-loopback secret.
+        let cfg = ServerConfig {
+            bind_addr: "0.0.0.0:2419".parse().unwrap(),
+            secret: "x".to_string(),
+            allow_non_loopback: true,
+            min_secret_len: Some(1),
+        };
+        match cfg.validate_bind_and_secret() {
+            Err(BindSecretPolicyError::SecretTooShort { min, got, .. }) => {
+                assert_eq!(min, MIN_SECRET_LEN_NON_LOOPBACK);
+                assert_eq!(got, 1);
+            }
+            other => panic!("expected SecretTooShort at floor 32, got {other:?}"),
+        }
+        assert_eq!(
+            effective_min_secret_len("0.0.0.0:2419".parse().unwrap(), Some(1)),
+            MIN_SECRET_LEN_NON_LOOPBACK
+        );
+        assert_eq!(
+            effective_min_secret_len("0.0.0.0:2419".parse().unwrap(), Some(64)),
+            64
+        );
     }
 
     #[test]

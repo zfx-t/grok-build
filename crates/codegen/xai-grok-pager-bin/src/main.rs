@@ -102,27 +102,41 @@ fn redact_secret_hint(secret: &str) -> String {
 
 /// Print startup information for the serve command.
 ///
-/// By default the master secret and full `?server-key=` URL are **not** printed.
-/// Pass `show_secret = true` (`--show-secret`) to print them once on a trusted tty.
-fn print_serve_startup_info(bind_addr: SocketAddr, secret: &str, show_secret: bool) {
+/// - **Auto-generated** secrets are printed in full once (they cannot be recovered
+///   later; a re-start mints a new token).
+/// - **User-supplied** secrets (`--secret` / `GROK_AGENT_SECRET`) are redacted
+///   unless `show_secret` (`--show-secret`) is set.
+fn print_serve_startup_info(
+    bind_addr: SocketAddr,
+    secret: &str,
+    show_secret: bool,
+    auto_generated: bool,
+) {
     eprintln!();
     eprintln!("   Grok agent server starting...");
     eprintln!();
     eprintln!("   Address:  {}:{}", bind_addr.ip(), bind_addr.port());
-    if show_secret {
-        eprintln!("   Secret:   {secret}");
+    // One-shot full print for auto-gen; opt-in full print for operator-supplied secrets.
+    if show_secret || auto_generated {
+        if auto_generated {
+            eprintln!("   Secret:   {secret}  (auto-generated; printed once)");
+        } else {
+            eprintln!("   Secret:   {secret}");
+        }
         eprintln!();
-        eprintln!(
-            "   WebSocket URL: ws://{bind_addr}/ws?server-key={secret}"
-        );
+        eprintln!("   WebSocket URL: ws://{bind_addr}/ws?server-key={secret}");
+        if auto_generated {
+            eprintln!();
+            eprintln!("   Tip: set GROK_AGENT_SECRET or --secret for a stable token.");
+        }
     } else {
         eprintln!("   Secret:   {} (redacted)", redact_secret_hint(secret));
         eprintln!("   WebSocket: ws://{bind_addr}/ws");
         eprintln!("             auth: Authorization: Bearer <secret>");
         eprintln!("                   or ?server-key=<secret>");
         eprintln!();
-        eprintln!("   Pass secret via GROK_AGENT_SECRET or --secret.");
-        eprintln!("   Re-run with --show-secret to print the full token once.");
+        eprintln!("   Secret was supplied via GROK_AGENT_SECRET / --secret.");
+        eprintln!("   Pass --show-secret on this process to print the full token once.");
     }
     eprintln!();
 }
@@ -1406,6 +1420,7 @@ async fn run_agent_command(
         Some(AgentCmd::Serve(a)) => {
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&a.headless, &mut agent_config);
+            let auto_generated = !a.secret_is_user_supplied();
             let secret = a.get_secret();
             let server_config = xai_grok_shell::agent::ServerConfig {
                 bind_addr: a.bind,
@@ -1418,7 +1433,9 @@ async fn run_agent_command(
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
-            print_serve_startup_info(a.bind, &secret, a.show_secret);
+            // Auto-generated tokens must be printed once (Issue 1); user-supplied
+            // secrets stay redacted unless --show-secret.
+            print_serve_startup_info(a.bind, &secret, a.show_secret, auto_generated);
             xai_grok_shell::agent::run_agent_server(server_config, agent_config).await
         }
         Some(AgentCmd::Leader(a)) => {

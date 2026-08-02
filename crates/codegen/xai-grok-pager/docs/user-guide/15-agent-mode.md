@@ -77,7 +77,20 @@ grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
 grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
 ```
 
-Clients connect over WebSocket and authenticate with the secret token. If you omit `--secret`, the agent prints a generated token at startup, or set `GROK_AGENT_SECRET`. The process keeps state across client reconnects. Permissions match other entry points; see [Permissions and safety](22-permissions-and-safety.md).
+Clients connect over WebSocket and authenticate with the secret token (`Authorization: Bearer <token>` or `?server-key=<token>`).
+
+**Secrets and startup banner**
+
+- Prefer a stable secret via `--secret` or `GROK_AGENT_SECRET`. User-supplied secrets are **redacted** in the startup banner by default; pass `--show-secret` to print the full token and `?server-key=` URL once.
+- If you omit the secret, the agent **auto-generates** one and prints it **once** at startup (re-running mints a new token). Use env/`--secret` when you need a stable value.
+- Minimum secret length: **12** characters on loopback, **32** on non-loopback. `--min-secret-len` can only **raise** that floor.
+
+**Bind policy**
+
+- Default bind is loopback (`127.0.0.1:2419`). Prefer loopback plus Tailscale/SSH/Cloudflare tunnel for remote access.
+- Binding a non-loopback address (`0.0.0.0`, LAN IP, …) requires `--allow-non-loopback` (or `GROK_AGENT_ALLOW_NON_LOOPBACK=1`) **and** a secret of at least 32 characters. Startup hard-fails otherwise.
+
+The process keeps state across client reconnects. Permissions match other entry points; see [Permissions and safety](22-permissions-and-safety.md).
 
 ---
 
