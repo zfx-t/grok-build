@@ -106,16 +106,25 @@ fn redact_secret_hint(secret: &str) -> String {
 ///   later; a re-start mints a new token).
 /// - **User-supplied** secrets (`--secret` / `GROK_AGENT_SECRET`) are redacted
 ///   unless `show_secret` (`--show-secret`) is set.
+/// - When `enable_ui` is set (`serve --ui` / `grok web`), prints the UI URL.
 fn print_serve_startup_info(
     bind_addr: SocketAddr,
     secret: &str,
     show_secret: bool,
     auto_generated: bool,
+    enable_ui: bool,
 ) {
     eprintln!();
-    eprintln!("   Grok agent server starting...");
+    if enable_ui {
+        eprintln!("   Grok Build Web starting...");
+    } else {
+        eprintln!("   Grok agent server starting...");
+    }
     eprintln!();
     eprintln!("   Address:  {}:{}", bind_addr.ip(), bind_addr.port());
+    if enable_ui {
+        eprintln!("   UI:       http://{bind_addr}/");
+    }
     // One-shot full print for auto-gen; opt-in full print for operator-supplied secrets.
     if show_secret || auto_generated {
         if auto_generated {
@@ -1422,11 +1431,13 @@ async fn run_agent_command(
             apply_headless_args_to_config(&a.headless, &mut agent_config);
             let auto_generated = !a.secret_is_user_supplied();
             let secret = a.get_secret();
+            let enable_ui = a.ui_enabled();
             let server_config = xai_grok_shell::agent::ServerConfig {
                 bind_addr: a.bind,
                 secret: secret.clone(),
                 allow_non_loopback: a.allow_non_loopback,
                 min_secret_len: a.min_secret_len,
+                enable_ui,
             };
             // Fail fast with a clear policy error before binding / printing banners.
             if let Err(e) = server_config.validate_bind_and_secret() {
@@ -1435,7 +1446,7 @@ async fn run_agent_command(
             }
             // Auto-generated tokens must be printed once (Issue 1); user-supplied
             // secrets stay redacted unless --show-secret.
-            print_serve_startup_info(a.bind, &secret, a.show_secret, auto_generated);
+            print_serve_startup_info(a.bind, &secret, a.show_secret, auto_generated, enable_ui);
             xai_grok_shell::agent::run_agent_server(server_config, agent_config).await
         }
         Some(AgentCmd::Leader(a)) => {
@@ -2014,6 +2025,30 @@ async fn async_main(args: PagerArgs) -> Result<()> {
                 enforce_version_policy_or_exit();
                 return run_agent_command(
                     agent_args,
+                    args.permission_mode_flag.clone(),
+                    args.trust,
+                    args.no_auto_update,
+                    args.disable_web_search,
+                    &update_config,
+                )
+                .await;
+            }
+            Command::Web(web_args) => {
+                // `grok web` ≡ `grok agent serve --ui` (UI forced on unless --no-ui).
+                if args.leader || args.no_leader {
+                    let flag = if args.leader {
+                        "--leader"
+                    } else {
+                        "--no-leader"
+                    };
+                    anyhow::bail!(
+                        "top-level {flag} applies to the pager TUI, not `grok web`. \
+                         Pass `{flag}` on `grok web` itself (agent-level flag)."
+                    );
+                }
+                enforce_version_policy_or_exit();
+                return run_agent_command(
+                    Box::new(web_args.into_agent_args()),
                     args.permission_mode_flag.clone(),
                     args.trust,
                     args.no_auto_update,

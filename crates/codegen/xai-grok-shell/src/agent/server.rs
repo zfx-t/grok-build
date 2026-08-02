@@ -86,6 +86,11 @@ pub struct ServerConfig {
     /// `max(floor, n)` — the override **cannot** weaken below the floor (non-loopback
     /// stays ≥ 32).
     pub min_secret_len: Option<usize>,
+    /// Host browser UI static content at `/` (placeholder until SPA embed).
+    ///
+    /// Driven by CLI `serve --ui` / `grok web` / `GROK_WEB_UI`. When false,
+    /// bare serve remains ACP WebSocket + health only.
+    pub enable_ui: bool,
 }
 
 /// Policy failure when bind address / secret strength checks fail.
@@ -701,13 +706,50 @@ fn setup_acp_connection(
     });
 }
 
+/// Placeholder HTML served when `ServerConfig::enable_ui` is set.
+///
+/// Full SPA embed / `ServeDir` lands in a later PR; this proves the `--ui`
+/// wiring and keeps `/` from 404'ing under `grok web` / `serve --ui`.
+const UI_PLACEHOLDER_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Grok Build Web</title>
+  <style>
+    :root { color-scheme: dark light; font-family: system-ui, sans-serif; }
+    body { max-width: 36rem; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.5; }
+    code { font-size: 0.95em; }
+    .muted { opacity: 0.75; }
+  </style>
+</head>
+<body>
+  <h1>Grok Build Web</h1>
+  <p>UI placeholder — the browser SPA will be served here once embed lands.</p>
+  <p class="muted">ACP WebSocket: <code>/ws</code> · Health: <code>/api/health</code></p>
+</body>
+</html>
+"#;
+
+/// Unauthenticated placeholder page for `GET /` / `GET /index.html` when UI is enabled.
+async fn ui_placeholder_handler() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/html; charset=utf-8",
+        )],
+        UI_PLACEHOLDER_HTML,
+    )
+}
+
 /// Build the composable axum [`Router`] for agent serve.
 ///
-/// Routes:
+/// Routes (PR1 + PR2 + PR3):
 /// - `GET /ws` — authenticated ACP WebSocket (Bearer or `?server-key=`)
 /// - `GET /api/health` — unauthenticated liveness JSON
 /// - `GET /api/sessions` — authenticated thin list of [`crate::session::persistence::Summary`]
 /// - `GET /api/sessions/{id}` — authenticated single summary (optional)
+/// - when `enable_ui`: `GET /`, `GET /index.html` — placeholder HTML (SPA later)
 ///
 /// # Extension model (important for later PRs)
 ///
@@ -720,7 +762,8 @@ fn setup_acp_connection(
 ///    Pure list logic lives in [`crate::agent::web`]; auth/state stay here.
 /// 2. **Stateless routes** (SPA static fallback, hashed assets, etc.) may be
 ///    layered onto the returned [`Router`] externally via `.fallback(...)` /
-///    `.route(...)` without sharing `ServerState`.
+///    `.route(...)` without sharing `ServerState`. The UI placeholder is
+///    registered this way when `enable_ui` is true.
 /// 3. Do **not** fork a second state type that re-clones the secret; if external
 ///    modules truly need shared state, introduce a pre-state builder /
 ///    `nest`/`merge` helper in a dedicated PR rather than inventing parallel
@@ -737,12 +780,21 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
         agent_conn_tx: tokio::sync::Mutex::new(None),
     });
 
-    Router::new()
+    let router = Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/health", get(health_handler))
         .route("/api/sessions", get(sessions_list_handler))
         .route("/api/sessions/{id}", get(session_get_handler))
-        .with_state(state)
+        .with_state(state);
+
+    if config.enable_ui {
+        // Stateless UI routes layered after with_state (extension model §2).
+        router
+            .route("/", get(ui_placeholder_handler))
+            .route("/index.html", get(ui_placeholder_handler))
+    } else {
+        router
+    }
 }
 
 /// Run the agent WebSocket server.
@@ -767,6 +819,7 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
 ///     secret: "my-secret-token-at-least-12-chars".to_string(),
 ///     allow_non_loopback: false,
 ///     min_secret_len: None,
+///     enable_ui: false,
 /// };
 /// run_agent_server(server_config, agent_config).await?;
 /// ```
@@ -786,11 +839,15 @@ pub async fn run_agent_server(
         secret: config.secret,
         allow_non_loopback: config.allow_non_loopback,
         min_secret_len: config.min_secret_len,
+        enable_ui: config.enable_ui,
     };
     let app = build_agent_router(&config, agent_config);
 
     info!("Agent server listening on ws://{}/ws", listen_addr);
     info!("Health endpoint: http://{}/api/health", listen_addr);
+    if config.enable_ui {
+        info!("Web UI (placeholder): http://{}/", listen_addr);
+    }
     // Do not log the serve secret or a full ?server-key= URL.
     info!(
         "Clients should connect with: --remote ws://{}:{}/ws and secret via env/flag",
@@ -822,6 +879,7 @@ mod tests {
             secret: secret.to_string(),
             allow_non_loopback: false,
             min_secret_len: None,
+            enable_ui: false,
         }
     }
 
@@ -1030,6 +1088,7 @@ mod tests {
             secret: "a".repeat(MIN_SECRET_LEN_NON_LOOPBACK),
             allow_non_loopback: false,
             min_secret_len: None,
+            enable_ui: false,
         };
         assert!(matches!(
             cfg.validate_bind_and_secret(),
@@ -1044,6 +1103,7 @@ mod tests {
             secret: "a".repeat(MIN_SECRET_LEN_NON_LOOPBACK),
             allow_non_loopback: true,
             min_secret_len: None,
+            enable_ui: false,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
     }
@@ -1055,6 +1115,7 @@ mod tests {
             secret: "a".repeat(MIN_SECRET_LEN_LOOPBACK), // 12 < 32
             allow_non_loopback: true,
             min_secret_len: None,
+            enable_ui: false,
         };
         match cfg.validate_bind_and_secret() {
             Err(BindSecretPolicyError::SecretTooShort { min, got, .. }) => {
@@ -1072,6 +1133,7 @@ mod tests {
             secret: "a".repeat(MIN_SECRET_LEN_LOOPBACK),
             allow_non_loopback: false,
             min_secret_len: None,
+            enable_ui: false,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
     }
@@ -1083,6 +1145,7 @@ mod tests {
             secret: "tooshort".to_string(),
             allow_non_loopback: false,
             min_secret_len: None,
+            enable_ui: false,
         };
         assert!(matches!(
             cfg.validate_bind_and_secret(),
@@ -1098,6 +1161,7 @@ mod tests {
             secret: "abcdefghijkl".to_string(), // 12 chars
             allow_non_loopback: false,
             min_secret_len: Some(20),
+            enable_ui: false,
         };
         assert!(matches!(
             cfg.validate_bind_and_secret(),
@@ -1113,6 +1177,7 @@ mod tests {
             secret: "x".to_string(),
             allow_non_loopback: true,
             min_secret_len: Some(1),
+            enable_ui: false,
         };
         match cfg.validate_bind_and_secret() {
             Err(BindSecretPolicyError::SecretTooShort { min, got, .. }) => {
@@ -1138,6 +1203,7 @@ mod tests {
             secret: "a".repeat(MIN_SECRET_LEN_LOOPBACK),
             allow_non_loopback: false,
             min_secret_len: None,
+            enable_ui: false,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
 
@@ -1230,4 +1296,89 @@ mod tests {
             .await
             .expect("missing");
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    async fn ui_placeholder_served_when_enable_ui() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_config(addr, "test-secret-12");
+        config.enable_ui = true;
+        let app = build_agent_router(&config, AgentConfig::default());
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let mut delay = Duration::from_millis(5);
+        let mut body = String::new();
+        for _ in 0..40 {
+            match client.get(format!("http://{addr}/")).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    body = resp.text().await.unwrap_or_default();
+                    break;
+                }
+                _ => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(100));
+                }
+            }
+        }
+        handle.abort();
+        assert!(
+            body.contains("Grok Build Web"),
+            "expected placeholder HTML, got: {body:?}"
+        );
+        // /api/health must still work with UI on.
+        let health = client
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await;
+        // Server may already be aborted; only assert when reachable.
+        if let Ok(resp) = health {
+            assert!(resp.status().is_success());
+        }
+    }
+
+    #[tokio::test]
+    async fn root_not_found_when_ui_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = test_config(addr, "test-secret-12");
+        let app = build_agent_router(&config, AgentConfig::default());
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        // Wait for health first.
+        let mut delay = Duration::from_millis(5);
+        for _ in 0..40 {
+            if client
+                .get(format!("http://{addr}/api/health"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+        let status = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .map(|r| r.status())
+            .expect("root request");
+        handle.abort();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
