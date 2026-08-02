@@ -629,6 +629,7 @@ impl AcpPrompter {
                     }
                     ClientType::Generic
                     | ClientType::GrokWeb
+                    | ClientType::GrokBuildWeb
                     | ClientType::Nebula
                     | ClientType::Extension => {
                         // For generic clients, use simpler options that display well
@@ -723,6 +724,7 @@ impl AcpPrompter {
                     }
                     ClientType::Generic
                     | ClientType::GrokWeb
+                    | ClientType::GrokBuildWeb
                     | ClientType::Nebula
                     | ClientType::Extension => self.fallback_options.clone(),
                 }
@@ -1447,6 +1449,7 @@ mod tests {
         for ct in [
             ClientType::Generic,
             ClientType::GrokWeb,
+            ClientType::GrokBuildWeb,
             ClientType::Nebula,
             ClientType::Extension,
         ] {
@@ -1457,6 +1460,48 @@ mod tests {
                 "client {ct:?}: must NOT see enable-always-approve",
             );
         }
+    }
+
+    /// MVP: GrokBuildWeb uses the Generic-class option sets (bash/edit/MCP),
+    /// never the fancy TUI rows and never enable-always-approve.
+    #[test]
+    fn grok_build_web_uses_generic_class_permission_options() {
+        let p = prompter(ClientType::GrokBuildWeb);
+        let generic = prompter(ClientType::Generic);
+
+        let bash = AccessKind::Bash("ls -la".to_owned());
+        let bash_opts = p.build_options(&bash);
+        let generic_bash = generic.build_options(&bash);
+        assert_eq!(
+            bash_opts.keys().map(|k| k.0.as_ref()).collect::<Vec<_>>(),
+            generic_bash
+                .keys()
+                .map(|k| k.0.as_ref())
+                .collect::<Vec<_>>(),
+            "GrokBuildWeb bash options must match Generic",
+        );
+        assert!(
+            !bash_opts.contains_key(&acp::PermissionOptionId::new("allow-always-command")),
+            "GrokBuildWeb must not get TUI allow-always-command",
+        );
+
+        let mcp = AccessKind::MCPTool {
+            name: "linear__list".to_owned(),
+            input: serde_json::Value::Null,
+        };
+        let mcp_opts = p.build_options(&mcp);
+        assert!(
+            mcp_opts.contains_key(&acp::PermissionOptionId::new("always-allow")),
+            "GrokBuildWeb MCP must use Generic fallback always-allow",
+        );
+        assert!(
+            !mcp_opts.contains_key(&acp::PermissionOptionId::new("allow-always-mcp")),
+            "GrokBuildWeb must not get TUI allow-always-mcp",
+        );
+        assert!(
+            !mcp_opts.contains_key(&enable_always_approve_id()),
+            "GrokBuildWeb must not see enable-always-approve",
+        );
     }
 
     /// The option has `kind = AllowAlways` (for default-focus / YOLO

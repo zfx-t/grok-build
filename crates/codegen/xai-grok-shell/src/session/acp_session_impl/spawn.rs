@@ -1162,7 +1162,11 @@ pub(crate) async fn spawn_session_actor(
         ClientType::Extension => {
             prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Extension
         }
-        ClientType::Generic => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Agent,
+        // Local Build SPA: never map to Web (cloud). Use Agent until a dedicated
+        // feedback ClientType exists; workspace `feedback_label` is still "build-web".
+        ClientType::Generic | ClientType::GrokBuildWeb => {
+            prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Agent
+        }
         ClientType::Desktop => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Desktop,
         ClientType::GrokPager => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Tui,
     };

@@ -122,6 +122,14 @@ pub enum ClientType {
     /// but without interactive `<`/`>` word selection.
     #[serde(rename = "grok_desktop")]
     Desktop,
+    /// Grok Build local web SPA — identified by clientIdentifier `"grok-build-web"`.
+    ///
+    /// **Must not** be confused with [`ClientType::GrokWeb`] (cloud product): wrong
+    /// telemetry labels and permission sets. MVP permission options match Generic
+    /// (no `enable-always-approve` prepend). Telemetry uses a distinct
+    /// `"build-web"` feedback label, not cloud `"web"`.
+    #[serde(rename = "grok-build-web", alias = "grok_build_web")]
+    GrokBuildWeb,
 }
 impl ClientType {
     /// Product token for the `User-Agent` header (e.g. `grok-pager`).
@@ -134,6 +142,7 @@ impl ClientType {
             Self::Extension => "grok-code-extension",
             Self::GrokPager => "grok-pager",
             Self::Desktop => "grok-desktop",
+            Self::GrokBuildWeb => "grok-build-web",
         }
     }
     /// Resolve from ACP `clientIdentifier` string (e.g. `"grok-web"`, `"grok-desktop"`).
@@ -144,6 +153,8 @@ impl ClientType {
             Some("grok-code-extension") => Self::Extension,
             Some("grok-desktop") => Self::Desktop,
             Some("grok-pager") => Self::GrokPager,
+            // Local Build SPA — never collapse onto GrokWeb (cloud).
+            Some("grok-build-web") => Self::GrokBuildWeb,
             _ => Self::Generic,
         }
     }
@@ -156,6 +167,8 @@ impl ClientType {
             Self::Extension => "extension",
             Self::Generic => "agent",
             Self::Desktop => "desktop",
+            // Distinct from cloud GrokWeb's `"web"`.
+            Self::GrokBuildWeb => "build-web",
         }
     }
 }
@@ -679,6 +692,62 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ClientType>("generic".into()).unwrap(),
             ClientType::Generic,
+        );
+    }
+
+    #[test]
+    fn from_client_identifier_maps_grok_build_web() {
+        assert_eq!(
+            ClientType::from_client_identifier(Some("grok-build-web")),
+            ClientType::GrokBuildWeb,
+        );
+        // Must never collapse onto the cloud product variant.
+        assert_ne!(
+            ClientType::from_client_identifier(Some("grok-build-web")),
+            ClientType::GrokWeb,
+        );
+        assert_eq!(
+            ClientType::from_client_identifier(Some("grok-web")),
+            ClientType::GrokWeb,
+        );
+        assert_eq!(
+            ClientType::from_client_identifier(None),
+            ClientType::Generic,
+        );
+        assert_eq!(
+            ClientType::from_client_identifier(Some("unknown-client")),
+            ClientType::Generic,
+        );
+    }
+
+    #[test]
+    fn grok_build_web_telemetry_labels_are_distinct_from_grok_web() {
+        assert_eq!(
+            ClientType::GrokBuildWeb.user_agent_label(),
+            "grok-build-web",
+        );
+        assert_eq!(ClientType::GrokBuildWeb.feedback_label(), "build-web");
+        assert_eq!(ClientType::GrokWeb.user_agent_label(), "grok-web");
+        assert_eq!(ClientType::GrokWeb.feedback_label(), "web");
+        assert_ne!(
+            ClientType::GrokBuildWeb.feedback_label(),
+            ClientType::GrokWeb.feedback_label(),
+        );
+    }
+
+    #[test]
+    fn client_type_deserializes_grok_build_web() {
+        assert_eq!(
+            serde_json::from_value::<ClientType>("grok-build-web".into()).unwrap(),
+            ClientType::GrokBuildWeb,
+        );
+        assert_eq!(
+            serde_json::from_value::<ClientType>("grok_build_web".into()).unwrap(),
+            ClientType::GrokBuildWeb,
+        );
+        assert_eq!(
+            serde_json::to_value(ClientType::GrokBuildWeb).unwrap(),
+            serde_json::Value::String("grok-build-web".into()),
         );
     }
 }
