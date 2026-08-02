@@ -18,7 +18,7 @@ use std::thread;
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, Query, State,
+        ConnectInfo, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
@@ -212,11 +212,29 @@ struct NewConnectionChannels {
     to_ws_tx: mpsc::UnboundedSender<String>,
 }
 
-/// Query parameters for WebSocket connection.
+/// Query parameters for WebSocket connection and authenticated REST.
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct WsQueryParams {
     #[serde(rename = "server-key")]
     pub server_key: Option<String>,
+}
+
+/// Query for `GET /api/sessions`: serve secret (same as WS) + optional cwd filter.
+#[derive(Debug, serde::Deserialize, Default)]
+struct SessionsQueryParams {
+    #[serde(rename = "server-key")]
+    server_key: Option<String>,
+    /// Absolute workspace path; when set, lists only that cwd (same as
+    /// `list_summaries(Some(cwd))` / ACP workspace-scoped list).
+    cwd: Option<String>,
+}
+
+impl SessionsQueryParams {
+    fn as_ws_auth(&self) -> WsQueryParams {
+        WsQueryParams {
+            server_key: self.server_key.clone(),
+        }
+    }
 }
 
 /// Validate the bearer token from request headers or query parameters.
@@ -239,6 +257,15 @@ fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &s
     }
 
     false
+}
+
+/// Unauthorized response shared by WS and authenticated `/api/*` routes.
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        "Invalid or missing authorization token",
+    )
+        .into_response()
 }
 
 /// Liveness / boot helper for web and ops clients.
@@ -268,15 +295,56 @@ async fn ws_handler(
     // Validate secret token from header or query param
     if !validate_auth(&headers, &query, &state.secret) {
         warn!("Unauthorized connection attempt from {}", addr);
-        return (
-            StatusCode::UNAUTHORIZED,
-            "Invalid or missing authorization token",
-        )
-            .into_response();
+        return unauthorized_response();
     }
 
     info!("Authenticated WebSocket connection from {}", addr);
     ws.on_upgrade(move |socket| handle_connection(socket, state, addr))
+}
+
+/// `GET /api/sessions` — thin REST view of [`crate::session::persistence::list_summaries`].
+///
+/// Requires the same serve secret as `/ws` (Bearer or `?server-key=`). Optional
+/// `?cwd=` scopes the list. Response: `{ "sessions": [ Summary, ... ] }`.
+async fn sessions_list_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<SessionsQueryParams>,
+) -> Response {
+    if !validate_auth(&headers, &query.as_ws_auth(), &state.secret) {
+        return unauthorized_response();
+    }
+
+    match crate::agent::web::sessions::list_sessions_thin(query.cwd.as_deref()).await {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => {
+            warn!("list_sessions_thin failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list sessions").into_response()
+        }
+    }
+}
+
+/// `GET /api/sessions/{id}` — single non-hidden [`crate::session::persistence::Summary`].
+///
+/// Same auth as the list endpoint. 404 when missing or filtered (hidden/subagent).
+async fn session_get_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<WsQueryParams>,
+    Path(id): Path<String>,
+) -> Response {
+    if !validate_auth(&headers, &query, &state.secret) {
+        return unauthorized_response();
+    }
+
+    match crate::agent::web::sessions::get_session_thin(&id).await {
+        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "session not found").into_response(),
+        Err(e) => {
+            warn!("get_session_thin failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to load session").into_response()
+        }
+    }
 }
 
 /// Handle an authenticated WebSocket connection.
@@ -592,9 +660,11 @@ fn setup_acp_connection(
 
 /// Build the composable axum [`Router`] for agent serve.
 ///
-/// Routes (PR1):
+/// Routes:
 /// - `GET /ws` — authenticated ACP WebSocket (Bearer or `?server-key=`)
 /// - `GET /api/health` — unauthenticated liveness JSON
+/// - `GET /api/sessions` — authenticated thin list of [`crate::session::persistence::Summary`]
+/// - `GET /api/sessions/{id}` — authenticated single summary (optional)
 ///
 /// # Extension model (important for later PRs)
 ///
@@ -604,6 +674,7 @@ fn setup_acp_connection(
 /// 1. **Stateful `/api/*` handlers** that need the serve secret, agent config,
 ///    or agent channel must be registered **in this module** (or as private
 ///    sibling handlers) *before* `with_state` — extend the route list here.
+///    Pure list logic lives in [`crate::agent::web`]; auth/state stay here.
 /// 2. **Stateless routes** (SPA static fallback, hashed assets, etc.) may be
 ///    layered onto the returned [`Router`] externally via `.fallback(...)` /
 ///    `.route(...)` without sharing `ServerState`.
@@ -626,6 +697,8 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/sessions", get(sessions_list_handler))
+        .route("/api/sessions/{id}", get(session_get_handler))
         .with_state(state)
 }
 
@@ -1024,5 +1097,94 @@ mod tests {
             min_secret_len: None,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
+
+    #[tokio::test]
+    async fn sessions_list_requires_auth_and_returns_summary_envelope() {
+        let secret = "sessions-list-secret";
+        let server = spawn_test_server(secret).await;
+        let addr = server.addr;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/sessions");
+
+        // Health stays open (control: secret not required).
+        let health = client
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await
+            .expect("health");
+        assert!(health.status().is_success());
+
+        // Missing auth → 401
+        let unauth = client.get(&url).send().await.expect("unauth");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong secret → 401
+        let wrong = client
+            .get(&url)
+            .header("authorization", "Bearer wrong")
+            .send()
+            .await
+            .expect("wrong");
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // Bearer OK → 200 with `{ sessions: [...] }` (Summary fields, not aliases)
+        let ok = client
+            .get(&url)
+            .header("authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .expect("ok")
+            .error_for_status()
+            .expect("sessions status");
+        let raw = ok.text().await.expect("body");
+        assert!(
+            !raw.contains(secret),
+            "sessions body must not leak serve secret; body={raw}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        let sessions = value
+            .get("sessions")
+            .and_then(|s| s.as_array())
+            .expect("sessions array");
+        // No invented top-level aliases on any row
+        for s in sessions {
+            assert!(s.get("sessionId").is_none());
+            assert!(s.get("title").is_none());
+            assert!(s.get("messageCount").is_none());
+            if s.get("info").is_some() {
+                assert!(s.pointer("/info/id").is_some());
+            }
+        }
+
+        // Query-param auth path (browser / historical wire format)
+        let q_url = format!("http://{addr}/api/sessions?server-key={secret}");
+        let q_ok = client
+            .get(&q_url)
+            .send()
+            .await
+            .expect("query auth")
+            .error_for_status()
+            .expect("query status");
+        let q_val: serde_json::Value = q_ok.json().await.expect("query json");
+        assert!(q_val.get("sessions").and_then(|s| s.as_array()).is_some());
     }
+
+    #[tokio::test]
+    async fn session_get_requires_auth_and_404s_unknown() {
+        let secret = "session-get-secret";
+        let server = spawn_test_server(secret).await;
+        let addr = server.addr;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/sessions/does-not-exist-id");
+
+        let unauth = client.get(&url).send().await.expect("unauth");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = client
+            .get(&url)
+            .header("authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .expect("missing");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
