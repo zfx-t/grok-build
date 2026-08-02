@@ -1447,6 +1447,9 @@ async fn run_agent_command(
                 allow_non_loopback: a.allow_non_loopback,
                 min_secret_len: a.min_secret_len,
                 enable_ui,
+                // Runtime override: set GROK_WEB_DIST (or future CLI flag).
+                // Compile-time embed: cargo feature `web-ui` (see web/README.md).
+                static_dir: None,
             };
             // Fail fast with a clear policy error before binding / printing banners.
             if let Err(e) = server_config.validate_bind_and_secret() {

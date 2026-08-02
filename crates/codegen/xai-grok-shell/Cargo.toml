@@ -14,6 +14,10 @@ dhat-heap = ["dep:dhat"]
 test-support = []
 # Local Computer Hub workspace_server (own/attach + crash-restart). Requires
 local-workspace = []
+# Embed `web/dist` into the binary for `serve --ui` / `grok web` when
+# `GROK_WEB_DIST` is unset. CI should build the SPA into `web/dist` before
+# `cargo build --features web-ui`. See `web/README.md`.
+web-ui = []
 default-bazel = [
     "local-workspace",
     "test-support",
@@ -62,7 +66,7 @@ thiserror = { workspace = true }
 clap = { workspace = true }
 dirs = "6"
 tokio-stream = { workspace = true }
-tower-http = { workspace = true, features = ["cors"] }
+tower-http = { workspace = true, features = ["cors", "fs"] }
 toml = { workspace = true, features = ["preserve_order"] }
 toml_edit = { workspace = true }
 tokio = { workspace = true, features = [

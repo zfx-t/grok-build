@@ -8,14 +8,10 @@
 //! ensures that session actors (and any in-flight prompts) survive client
 //! disconnects — when a client reconnects and loads an existing session, ongoing
 //! work continues to stream to the new connection.
-//!
-//! Outbound allow-listed reverse RPCs (`RequestPermission`,
-//! `x.ai/folder_trust/request`) are held in a selective pending queue across
-//! disconnect so ask-mode / folder-trust survive mobile reconnect (KD11).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
@@ -23,13 +19,14 @@ use std::thread;
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, Path, Query, State,
+        ConnectInfo, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
+use tower_http::services::{ServeDir, ServeFile};
 use futures::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
@@ -48,9 +45,6 @@ use xai_acp_lib::{
 use crate::agent::config::{Config as AgentConfig, ModelEntry};
 use crate::agent::models::{ModelFetchAuth, prefetch_models_blocking};
 use crate::agent::mvp_agent::MvpAgent;
-use crate::agent::pending_client_rpc::{
-    self, PENDING_TTL_SWEEP_INTERVAL, PendingClientRpcRelay,
-};
 
 use indexmap::IndexMap;
 
@@ -59,10 +53,13 @@ pub const MIN_SECRET_LEN_LOOPBACK: usize = 12;
 /// Minimum serve secret length when binding a non-loopback address.
 pub const MIN_SECRET_LEN_NON_LOOPBACK: usize = 32;
 
-/// Shared relay state: current owner + selective pending client-RPC queue.
+/// Swappable destination for the relay task.
 ///
-/// Lives on the agent `LocalSet` only (`Rc`/`RefCell`, not `Send`).
-type RelayState = Rc<RefCell<PendingClientRpcRelay>>;
+/// Points at the current ACP connection's gateway sender. When no client is
+/// connected, the value is `None` and outbound messages are silently dropped
+/// (matching the old behaviour where the gateway channel's receiver was simply
+/// gone).
+type RelayDest = Rc<RefCell<Option<mpsc::UnboundedSender<AcpClientMessage>>>>;
 
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
@@ -86,11 +83,18 @@ pub struct ServerConfig {
     /// `max(floor, n)` — the override **cannot** weaken below the floor (non-loopback
     /// stays ≥ 32).
     pub min_secret_len: Option<usize>,
-    /// Host browser UI static content at `/` (placeholder until SPA embed).
+    /// Host browser UI static content at `/` (ServeDir / embed / placeholder).
     ///
     /// Driven by CLI `serve --ui` / `grok web` / `GROK_WEB_UI`. When false,
     /// bare serve remains ACP WebSocket + health only.
     pub enable_ui: bool,
+    /// Optional override for the static asset directory (tests / future flags).
+    ///
+    /// When `None` and `enable_ui` is true, resolution is:
+    /// 1. env `GROK_WEB_DIST` if set to an existing directory
+    /// 2. else embedded `web/dist` when cargo feature `web-ui` is enabled
+    /// 3. else built-in placeholder HTML
+    pub static_dir: Option<PathBuf>,
 }
 
 /// Policy failure when bind address / secret strength checks fail.
@@ -222,29 +226,11 @@ struct NewConnectionChannels {
     to_ws_tx: mpsc::UnboundedSender<String>,
 }
 
-/// Query parameters for WebSocket connection and authenticated REST.
+/// Query parameters for WebSocket connection.
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct WsQueryParams {
     #[serde(rename = "server-key")]
     pub server_key: Option<String>,
-}
-
-/// Query for `GET /api/sessions`: serve secret (same as WS) + optional cwd filter.
-#[derive(Debug, serde::Deserialize, Default)]
-struct SessionsQueryParams {
-    #[serde(rename = "server-key")]
-    server_key: Option<String>,
-    /// Absolute workspace path; when set, lists only that cwd (same as
-    /// `list_summaries(Some(cwd))` / ACP workspace-scoped list).
-    cwd: Option<String>,
-}
-
-impl SessionsQueryParams {
-    fn as_ws_auth(&self) -> WsQueryParams {
-        WsQueryParams {
-            server_key: self.server_key.clone(),
-        }
-    }
 }
 
 /// Validate the bearer token from request headers or query parameters.
@@ -267,15 +253,6 @@ fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &s
     }
 
     false
-}
-
-/// Unauthorized response shared by WS and authenticated `/api/*` routes.
-fn unauthorized_response() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        "Invalid or missing authorization token",
-    )
-        .into_response()
 }
 
 /// Liveness / boot helper for web and ops clients.
@@ -305,56 +282,15 @@ async fn ws_handler(
     // Validate secret token from header or query param
     if !validate_auth(&headers, &query, &state.secret) {
         warn!("Unauthorized connection attempt from {}", addr);
-        return unauthorized_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing authorization token",
+        )
+            .into_response();
     }
 
     info!("Authenticated WebSocket connection from {}", addr);
     ws.on_upgrade(move |socket| handle_connection(socket, state, addr))
-}
-
-/// `GET /api/sessions` — thin REST view of [`crate::session::persistence::list_summaries`].
-///
-/// Requires the same serve secret as `/ws` (Bearer or `?server-key=`). Optional
-/// `?cwd=` scopes the list. Response: `{ "sessions": [ Summary, ... ] }`.
-async fn sessions_list_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Query(query): Query<SessionsQueryParams>,
-) -> Response {
-    if !validate_auth(&headers, &query.as_ws_auth(), &state.secret) {
-        return unauthorized_response();
-    }
-
-    match crate::agent::web::sessions::list_sessions_thin(query.cwd.as_deref()).await {
-        Ok(body) => Json(body).into_response(),
-        Err(e) => {
-            warn!("list_sessions_thin failed: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list sessions").into_response()
-        }
-    }
-}
-
-/// `GET /api/sessions/{id}` — single non-hidden [`crate::session::persistence::Summary`].
-///
-/// Same auth as the list endpoint. 404 when missing or filtered (hidden/subagent).
-async fn session_get_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Query(query): Query<WsQueryParams>,
-    Path(id): Path<String>,
-) -> Response {
-    if !validate_auth(&headers, &query, &state.secret) {
-        return unauthorized_response();
-    }
-
-    match crate::agent::web::sessions::get_session_thin(&id).await {
-        Ok(Some(summary)) => Json(summary).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "session not found").into_response(),
-        Err(e) => {
-            warn!("get_session_thin failed: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to load session").into_response()
-        }
-    }
 }
 
 /// Handle an authenticated WebSocket connection.
@@ -544,48 +480,42 @@ async fn run_persistent_agent(
             .unwrap_or_else(crate::agent::init::exit_on_config_error),
     );
 
-    // Selective pending client-RPC queue between the persistent gateway and
-    // per-connection GatewayReceiver (oneshots stay intact across reconnect).
-    let relay_state: RelayState = Rc::new(RefCell::new(PendingClientRpcRelay::new()));
+    let relay_dest: RelayDest = Rc::new(RefCell::new(None));
 
-    // Relay task: forward (or queue allow-listed) messages to the current owner.
-    let relay_state_for_task = relay_state.clone();
+    // Relay task: reads from the persistent gateway channel and forwards to
+    // whichever ACP connection is currently active.
+    let relay_dest_for_task = relay_dest.clone();
     tokio::task::spawn_local(async move {
-        let mut ttl_sweep = tokio::time::interval(PENDING_TTL_SWEEP_INTERVAL);
-        ttl_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                maybe_msg = gw_rx.recv() => {
-                    match maybe_msg {
-                        Some(msg) => relay_state_for_task.borrow_mut().handle(msg),
-                        None => break, // persistent gateway closed
-                    }
-                }
-                _ = ttl_sweep.tick() => {
-                    relay_state_for_task
-                        .borrow_mut()
-                        .expire_due(std::time::Instant::now());
-                }
+        while let Some(msg) = gw_rx.recv().await {
+            let maybe_tx = relay_dest_for_task.borrow().clone();
+            if let Some(tx) = maybe_tx
+                && tx.send(msg).is_err()
+            {
+                // Connection's gateway receiver was dropped — clear it.
+                *relay_dest_for_task.borrow_mut() = None;
             }
+            // If no connection, the message (and its response_tx) is dropped.
+            // The caller (session actor) gets a send error which is already
+            // handled with `let _ = ...`.
         }
     });
 
     // Accept new connections in a loop
     while let Some(channels) = connection_rx.recv().await {
         info!("Agent thread: setting up new ACP connection (reconnect)");
-        setup_acp_connection(agent.clone(), channels, relay_state.clone());
+        setup_acp_connection(agent.clone(), channels, relay_dest.clone());
     }
 
     info!("Agent thread: connection channel closed, exiting");
 }
 
 /// Set up a new ACP connection for a WebSocket connection, reusing the existing
-/// MvpAgent. The relay owner is updated so session actor notifications flow to
-/// the new client; pending allow-listed reverse RPCs drain after `initialize`.
+/// MvpAgent. The relay destination is updated so that session actor notifications
+/// flow to the new client.
 fn setup_acp_connection(
     agent: Rc<MvpAgent>,
     channels: NewConnectionChannels,
-    relay_state: RelayState,
+    relay_dest: RelayDest,
 ) {
     let NewConnectionChannels {
         mut from_ws_rx,
@@ -603,8 +533,8 @@ fn setup_acp_connection(
     // The relay task will forward persistent-channel messages here.
     let (conn_gw_tx, conn_gw_rx) = tokio::sync::mpsc::unbounded_channel::<AcpClientMessage>();
 
-    // Supersede previous owner; queue is retained until initialize completes.
-    let owner_gen = relay_state.borrow_mut().set_owner(conn_gw_tx);
+    // Point the relay at this new connection's channel
+    *relay_dest.borrow_mut() = Some(conn_gw_tx);
 
     // Create new ACP connection reusing the same MvpAgent (via Rc clone).
     // `Agent` is implemented for `Rc<T: Agent>` so this works.
@@ -618,17 +548,7 @@ fn setup_acp_connection(
             .run(),
     );
 
-    // Track in-flight `initialize` request ids so we can mark interactive_ready
-    // (and drain the pending queue) once the agent answers.
-    let pending_init_ids: Rc<RefCell<HashSet<serde_json::Value>>> =
-        Rc::new(RefCell::new(HashSet::new()));
-
-    // Task: Forward WS messages → agent (incoming ACP bytes).
-    // Clear owner on ingress EOF so allow-listed RPCs park immediately rather
-    // than racing into a dying GatewayReceiver while handle_io is still winding
-    // down (handle_io clear remains as a backstop).
-    let pending_init_ids_in = pending_init_ids.clone();
-    let relay_state_in = relay_state.clone();
+    // Task: Forward WS messages → agent (incoming ACP bytes)
     tokio::task::spawn_local(async move {
         while let Some(msg) = from_ws_rx.recv().await {
             // Log messages that lack both `id` and `method` — the ACP layer
@@ -643,9 +563,6 @@ fn setup_acp_connection(
                     "incoming WS message has neither id nor method"
                 );
             }
-            if let Some(id) = pending_client_rpc::initialize_request_id(&msg) {
-                pending_init_ids_in.borrow_mut().insert(id);
-            }
             if agent_read_tx.write_all(msg.as_bytes()).await.is_err() {
                 break;
             }
@@ -653,15 +570,13 @@ fn setup_acp_connection(
                 break;
             }
         }
-        // WS ingress closed — park allow-listed reverse RPCs now.
-        relay_state_in.borrow_mut().clear_owner_if_gen(owner_gen);
-        // Simplex writer drop causes handle_io to complete; MvpAgent stays alive.
+        // WS disconnected — the simplex writer is dropped, causing `handle_io`
+        // to complete. The GatewayReceiver for this connection will also stop.
+        // But the MvpAgent and session actors stay alive, ready for the next
+        // connection.
     });
 
-    // Task: Forward agent messages → WS (outgoing ACP bytes); mark ready on
-    // successful initialize *result* so queued reverse RPCs can drain.
-    let relay_state_out = relay_state.clone();
-    let pending_init_ids_out = pending_init_ids;
+    // Task: Forward agent messages → WS (outgoing ACP bytes)
     tokio::task::spawn_local(async move {
         let mut reader = BufReader::new(agent_write_rx);
         let mut line = String::new();
@@ -672,21 +587,8 @@ fn setup_acp_connection(
                 Ok(0) => break,
                 Ok(_) => {
                     let msg = line.trim_end_matches(['\r', '\n']);
-                    if !msg.is_empty() {
-                        // Only a successful initialize result returns true;
-                        // error responses clear the pending id without draining.
-                        if pending_client_rpc::take_initialize_response_id(
-                            msg,
-                            &mut pending_init_ids_out.borrow_mut(),
-                        ) {
-                            relay_state_out.borrow_mut().mark_interactive_ready(owner_gen);
-                        }
-                        if to_ws_tx.send(msg.to_string()).is_err() {
-                            // Egress dead — clear owner so subsequent allow-listed
-                            // RPCs park instead of forwarding into a dead path.
-                            relay_state_out.borrow_mut().clear_owner_if_gen(owner_gen);
-                            break;
-                        }
+                    if !msg.is_empty() && to_ws_tx.send(msg.to_string()).is_err() {
+                        break;
                     }
                 }
                 Err(_) => break,
@@ -696,20 +598,15 @@ fn setup_acp_connection(
 
     // Run the ACP IO handler — fire-and-forget since we don't block the
     // connection loop. It completes when the WS disconnects.
-    let relay_state_done = relay_state;
     tokio::task::spawn_local(async move {
         let _ = handle_io.await;
         info!("ACP connection IO handler completed");
-        // Backstop: if this generation is still current, clear the owner so
-        // subsequent allow-listed reverse RPCs park in the queue.
-        relay_state_done.borrow_mut().clear_owner_if_gen(owner_gen);
     });
 }
 
-/// Placeholder HTML served when `ServerConfig::enable_ui` is set.
+/// Placeholder HTML when UI is enabled but no external dist and no `web-ui` embed.
 ///
-/// Full SPA embed / `ServeDir` lands in a later PR; this proves the `--ui`
-/// wiring and keeps `/` from 404'ing under `grok web` / `serve --ui`.
+/// Prefer `GROK_WEB_DIST` or cargo feature `web-ui` (see `web/README.md`).
 const UI_PLACEHOLDER_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -725,31 +622,174 @@ const UI_PLACEHOLDER_HTML: &str = r#"<!DOCTYPE html>
 </head>
 <body>
   <h1>Grok Build Web</h1>
-  <p>UI placeholder — the browser SPA will be served here once embed lands.</p>
+  <p>UI placeholder — set <code>GROK_WEB_DIST</code> or build with <code>--features web-ui</code>.</p>
   <p class="muted">ACP WebSocket: <code>/ws</code> · Health: <code>/api/health</code></p>
 </body>
 </html>
 "#;
 
-/// Unauthenticated placeholder page for `GET /` / `GET /index.html` when UI is enabled.
-async fn ui_placeholder_handler() -> impl IntoResponse {
+/// Embedded SPA index when cargo feature `web-ui` is enabled.
+///
+/// CI builds the real SPA into workspace `web/dist` before compiling with
+/// `--features web-ui`. Until then this is the minimal placeholder under
+/// `web/dist/index.html`. Path is relative to this crate's `Cargo.toml`.
+#[cfg(feature = "web-ui")]
+const UI_EMBEDDED_INDEX_HTML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../web/dist/index.html"
+));
+
+/// How UI static content is sourced when `enable_ui` is true.
+#[derive(Debug, Clone)]
+enum UiStaticSource {
+    /// Filesystem directory via `ServeDir` + SPA fallback.
+    Dir(PathBuf),
+    /// Compile-time embed (`web-ui` feature).
+    #[cfg(feature = "web-ui")]
+    Embedded,
+    /// In-binary placeholder HTML (no external dist, no embed feature).
+    Placeholder,
+}
+
+/// True when `dir` is usable as a UI static root (`is_dir`, preferably with index).
+fn take_ui_static_dir(dir: PathBuf, source_label: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if !dir.join("index.html").is_file() {
+        warn!(
+            path = %dir.display(),
+            source = source_label,
+            "UI static dir has no index.html; SPA fallback will 404 until one is added"
+        );
+    }
+    Some(dir)
+}
+
+/// Resolve UI static source: `static_dir` → `GROK_WEB_DIST` → embed → placeholder.
+fn resolve_ui_static_source(config: &ServerConfig) -> UiStaticSource {
+    if let Some(dir) = config.static_dir.as_ref() {
+        if let Some(dir) = take_ui_static_dir(dir.clone(), "ServerConfig.static_dir") {
+            return UiStaticSource::Dir(dir);
+        }
+        warn!(
+            path = %dir.display(),
+            "ServerConfig.static_dir is not a directory; ignoring"
+        );
+    }
+    if let Ok(raw) = std::env::var("GROK_WEB_DIST") {
+        let path = PathBuf::from(&raw);
+        if let Some(dir) = take_ui_static_dir(path.clone(), "GROK_WEB_DIST") {
+            return UiStaticSource::Dir(dir);
+        }
+        if !raw.is_empty() {
+            warn!(
+                path = %path.display(),
+                "GROK_WEB_DIST is set but not a directory; falling back"
+            );
+        }
+    }
+    #[cfg(feature = "web-ui")]
+    {
+        return UiStaticSource::Embedded;
+    }
+    #[cfg(not(feature = "web-ui"))]
+    {
+        UiStaticSource::Placeholder
+    }
+}
+
+fn html_response(body: &'static str) -> impl IntoResponse {
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/html; charset=utf-8",
         )],
-        UI_PLACEHOLDER_HTML,
+        body,
     )
+}
+
+/// Paths reserved for API / WS — must never receive SPA `index.html`.
+///
+/// Exact registered routes (`GET /ws`, `GET /api/health`) still win; this fence
+/// covers **unregistered** paths under those prefixes so a global SPA fallback
+/// cannot return HTML 200 for e.g. `/api/sessions` or `/ws/extra`.
+fn is_reserved_api_or_ws_path(path: &str) -> bool {
+    path == "/ws"
+        || path.starts_with("/ws/")
+        || path == "/api"
+        || path.starts_with("/api/")
+}
+
+/// 404 for unregistered `/api/*` and non-exact `/ws/*` (JSON body, not SPA HTML).
+async fn reserved_prefix_not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/json; charset=utf-8",
+        )],
+        r#"{"error":"not_found"}"#,
+    )
+}
+
+/// SPA index for non-reserved paths (placeholder / embed modes).
+async fn ui_spa_fallback(uri: Uri) -> Response {
+    if is_reserved_api_or_ws_path(uri.path()) {
+        return reserved_prefix_not_found().await.into_response();
+    }
+    ui_index_html().into_response()
+}
+
+fn ui_index_html() -> impl IntoResponse {
+    #[cfg(feature = "web-ui")]
+    {
+        // Feature on: resolve prefers embed over placeholder for this handler.
+        html_response(UI_EMBEDDED_INDEX_HTML)
+    }
+    #[cfg(not(feature = "web-ui"))]
+    {
+        html_response(UI_PLACEHOLDER_HTML)
+    }
+}
+
+/// `ServeDir` with SPA fallback: missing **non-reserved** paths serve `index.html`.
+///
+/// Reserved `/api/*` and `/ws*` never reach this service — they are fenced on the
+/// router (nested `/api` catch-all + `/ws/{*rest}`) before the fallback.
+fn spa_serve_dir(dir: &Path) -> ServeDir<ServeFile> {
+    let index = dir.join("index.html");
+    ServeDir::new(dir).fallback(ServeFile::new(index))
+}
+
+/// Attach UI static hosting as a router fallback (after `/ws` + `/api` fencing).
+fn attach_ui_static(router: Router, source: UiStaticSource) -> Router {
+    match source {
+        UiStaticSource::Dir(dir) => {
+            info!(path = %dir.display(), "Web UI static dir (ServeDir + SPA fallback)");
+            router.fallback_service(spa_serve_dir(&dir))
+        }
+        #[cfg(feature = "web-ui")]
+        UiStaticSource::Embedded => {
+            info!("Web UI: embedded web/dist (feature web-ui)");
+            // Unknown non-reserved paths → index.html (client-side routes).
+            router.fallback(get(ui_spa_fallback))
+        }
+        UiStaticSource::Placeholder => {
+            info!("Web UI: built-in placeholder HTML");
+            router.fallback(get(ui_spa_fallback))
+        }
+    }
 }
 
 /// Build the composable axum [`Router`] for agent serve.
 ///
-/// Routes (PR1 + PR2 + PR3):
+/// Routes (PR1 + PR3 + PR4):
 /// - `GET /ws` — authenticated ACP WebSocket (Bearer or `?server-key=`)
-/// - `GET /api/health` — unauthenticated liveness JSON
-/// - `GET /api/sessions` — authenticated thin list of [`crate::session::persistence::Summary`]
-/// - `GET /api/sessions/{id}` — authenticated single summary (optional)
-/// - when `enable_ui`: `GET /`, `GET /index.html` — placeholder HTML (SPA later)
+/// - `GET /api/health` — unauthenticated liveness JSON (under nested `/api`)
+/// - unregistered `/api/*` and `/ws/*` → **404 JSON** (never SPA HTML)
+/// - when `enable_ui`: static fallback (`GROK_WEB_DIST` / embed / placeholder)
+///   with SPA `index.html` for unknown **non-reserved** paths
 ///
 /// # Extension model (important for later PRs)
 ///
@@ -757,13 +797,12 @@ async fn ui_placeholder_handler() -> impl IntoResponse {
 /// function. That means:
 ///
 /// 1. **Stateful `/api/*` handlers** that need the serve secret, agent config,
-///    or agent channel must be registered **in this module** (or as private
-///    sibling handlers) *before* `with_state` — extend the route list here.
-///    Pure list logic lives in [`crate::agent::web`]; auth/state stay here.
-/// 2. **Stateless routes** (SPA static fallback, hashed assets, etc.) may be
-///    layered onto the returned [`Router`] externally via `.fallback(...)` /
-///    `.route(...)` without sharing `ServerState`. The UI placeholder is
-///    registered this way when `enable_ui` is true.
+///    or agent channel must be registered **on the nested `/api` router** (or
+///    as private sibling handlers) *before* `with_state` — extend the nest
+///    here so they beat the `/api` catch-all 404.
+/// 2. **Stateless routes** (SPA static fallback, hashed assets, etc.) are
+///    layered as a **fallback** after `/ws` and `/api/*` so they never shadow
+///    those prefixes. See [`attach_ui_static`] / `web/README.md`.
 /// 3. Do **not** fork a second state type that re-clones the secret; if external
 ///    modules truly need shared state, introduce a pre-state builder /
 ///    `nest`/`merge` helper in a dedicated PR rather than inventing parallel
@@ -780,18 +819,22 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
         agent_conn_tx: tokio::sync::Mutex::new(None),
     });
 
+    // API + WS first (with prefix catch-alls), then optional SPA static fallback.
+    // Nested `/api` fallback ensures unregistered REST paths return 404 JSON
+    // rather than SPA index.html when UI fallback is attached.
+    let api = Router::new()
+        .route("/health", get(health_handler))
+        .fallback(any(reserved_prefix_not_found));
+
     let router = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/api/health", get(health_handler))
-        .route("/api/sessions", get(sessions_list_handler))
-        .route("/api/sessions/{id}", get(session_get_handler))
+        // Non-exact /ws/* must not fall through to SPA HTML.
+        .route("/ws/{*rest}", any(reserved_prefix_not_found))
+        .nest("/api", api)
         .with_state(state);
 
     if config.enable_ui {
-        // Stateless UI routes layered after with_state (extension model §2).
-        router
-            .route("/", get(ui_placeholder_handler))
-            .route("/index.html", get(ui_placeholder_handler))
+        attach_ui_static(router, resolve_ui_static_source(config))
     } else {
         router
     }
@@ -820,6 +863,7 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
 ///     allow_non_loopback: false,
 ///     min_secret_len: None,
 ///     enable_ui: false,
+///     static_dir: None,
 /// };
 /// run_agent_server(server_config, agent_config).await?;
 /// ```
@@ -840,13 +884,14 @@ pub async fn run_agent_server(
         allow_non_loopback: config.allow_non_loopback,
         min_secret_len: config.min_secret_len,
         enable_ui: config.enable_ui,
+        static_dir: config.static_dir,
     };
     let app = build_agent_router(&config, agent_config);
 
     info!("Agent server listening on ws://{}/ws", listen_addr);
     info!("Health endpoint: http://{}/api/health", listen_addr);
     if config.enable_ui {
-        info!("Web UI (placeholder): http://{}/", listen_addr);
+        info!("Web UI: http://{}/", listen_addr);
     }
     // Do not log the serve secret or a full ?server-key= URL.
     info!(
@@ -880,7 +925,27 @@ mod tests {
             allow_non_loopback: false,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         }
+    }
+
+    /// Wait until `/api/health` succeeds (server accept loop is up).
+    async fn wait_ready(client: &reqwest::Client, addr: SocketAddr) {
+        let mut delay = Duration::from_millis(5);
+        for _ in 0..40 {
+            if client
+                .get(format!("http://{addr}/api/health"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+        panic!("server did not become ready on /api/health");
     }
 
     /// Live test server; aborts the accept task on drop.
@@ -1089,6 +1154,7 @@ mod tests {
             allow_non_loopback: false,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         };
         assert!(matches!(
             cfg.validate_bind_and_secret(),
@@ -1104,6 +1170,7 @@ mod tests {
             allow_non_loopback: true,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
     }
@@ -1116,6 +1183,7 @@ mod tests {
             allow_non_loopback: true,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         };
         match cfg.validate_bind_and_secret() {
             Err(BindSecretPolicyError::SecretTooShort { min, got, .. }) => {
@@ -1134,6 +1202,7 @@ mod tests {
             allow_non_loopback: false,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
     }
@@ -1146,6 +1215,7 @@ mod tests {
             allow_non_loopback: false,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         };
         assert!(matches!(
             cfg.validate_bind_and_secret(),
@@ -1162,6 +1232,7 @@ mod tests {
             allow_non_loopback: false,
             min_secret_len: Some(20),
             enable_ui: false,
+            static_dir: None,
         };
         assert!(matches!(
             cfg.validate_bind_and_secret(),
@@ -1178,6 +1249,7 @@ mod tests {
             allow_non_loopback: true,
             min_secret_len: Some(1),
             enable_ui: false,
+            static_dir: None,
         };
         match cfg.validate_bind_and_secret() {
             Err(BindSecretPolicyError::SecretTooShort { min, got, .. }) => {
@@ -1204,99 +1276,12 @@ mod tests {
             allow_non_loopback: false,
             min_secret_len: None,
             enable_ui: false,
+            static_dir: None,
         };
         assert!(cfg.validate_bind_and_secret().is_ok());
-
-    #[tokio::test]
-    async fn sessions_list_requires_auth_and_returns_summary_envelope() {
-        let secret = "sessions-list-secret";
-        let server = spawn_test_server(secret).await;
-        let addr = server.addr;
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/api/sessions");
-
-        // Health stays open (control: secret not required).
-        let health = client
-            .get(format!("http://{addr}/api/health"))
-            .send()
-            .await
-            .expect("health");
-        assert!(health.status().is_success());
-
-        // Missing auth → 401
-        let unauth = client.get(&url).send().await.expect("unauth");
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-
-        // Wrong secret → 401
-        let wrong = client
-            .get(&url)
-            .header("authorization", "Bearer wrong")
-            .send()
-            .await
-            .expect("wrong");
-        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
-
-        // Bearer OK → 200 with `{ sessions: [...] }` (Summary fields, not aliases)
-        let ok = client
-            .get(&url)
-            .header("authorization", format!("Bearer {secret}"))
-            .send()
-            .await
-            .expect("ok")
-            .error_for_status()
-            .expect("sessions status");
-        let raw = ok.text().await.expect("body");
-        assert!(
-            !raw.contains(secret),
-            "sessions body must not leak serve secret; body={raw}"
-        );
-        let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
-        let sessions = value
-            .get("sessions")
-            .and_then(|s| s.as_array())
-            .expect("sessions array");
-        // No invented top-level aliases on any row
-        for s in sessions {
-            assert!(s.get("sessionId").is_none());
-            assert!(s.get("title").is_none());
-            assert!(s.get("messageCount").is_none());
-            if s.get("info").is_some() {
-                assert!(s.pointer("/info/id").is_some());
-            }
-        }
-
-        // Query-param auth path (browser / historical wire format)
-        let q_url = format!("http://{addr}/api/sessions?server-key={secret}");
-        let q_ok = client
-            .get(&q_url)
-            .send()
-            .await
-            .expect("query auth")
-            .error_for_status()
-            .expect("query status");
-        let q_val: serde_json::Value = q_ok.json().await.expect("query json");
-        assert!(q_val.get("sessions").and_then(|s| s.as_array()).is_some());
     }
 
     #[tokio::test]
-    async fn session_get_requires_auth_and_404s_unknown() {
-        let secret = "session-get-secret";
-        let server = spawn_test_server(secret).await;
-        let addr = server.addr;
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/api/sessions/does-not-exist-id");
-
-        let unauth = client.get(&url).send().await.expect("unauth");
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-
-        let missing = client
-            .get(&url)
-            .header("authorization", format!("Bearer {secret}"))
-            .send()
-            .await
-            .expect("missing");
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-
     async fn ui_placeholder_served_when_enable_ui() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1312,26 +1297,9 @@ mod tests {
             .unwrap();
         });
         let client = reqwest::Client::new();
-        // Wait for readiness while server stays up.
-        let mut delay = Duration::from_millis(5);
-        let mut ready = false;
-        for _ in 0..40 {
-            if client
-                .get(format!("http://{addr}/api/health"))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false)
-            {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(100));
-        }
-        assert!(ready, "server did not become ready on /api/health");
+        wait_ready(&client, addr).await;
 
-        // Root placeholder
+        // Root index (placeholder or embed depending on feature)
         let root = client
             .get(format!("http://{addr}/"))
             .send()
@@ -1341,20 +1309,24 @@ mod tests {
         let root_body = root.text().await.unwrap_or_default();
         assert!(
             root_body.contains("Grok Build Web"),
-            "expected placeholder HTML at /, got: {root_body:?}"
+            "expected UI HTML at /, got: {root_body:?}"
         );
 
-        // /index.html is the same placeholder route
-        let index = client
-            .get(format!("http://{addr}/index.html"))
+        // SPA fallback: unknown client route still returns index HTML
+        let spa = client
+            .get(format!("http://{addr}/session/abc"))
             .send()
             .await
-            .expect("GET /index.html");
-        assert!(index.status().is_success());
-        let index_body = index.text().await.unwrap_or_default();
+            .expect("GET /session/abc");
         assert!(
-            index_body.contains("Grok Build Web"),
-            "expected placeholder HTML at /index.html, got: {index_body:?}"
+            spa.status().is_success(),
+            "SPA fallback should return 200, got {}",
+            spa.status()
+        );
+        let spa_body = spa.text().await.unwrap_or_default();
+        assert!(
+            spa_body.contains("Grok Build Web"),
+            "expected SPA index HTML, got: {spa_body:?}"
         );
 
         // Health still succeeds with UI on (no route shadow).
@@ -1364,6 +1336,57 @@ mod tests {
             .await
             .expect("GET /api/health");
         assert!(health.status().is_success());
+        let health_ct = health
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            health_ct.contains("json"),
+            "SPA fallback must not shadow /api/health; content-type={health_ct}"
+        );
+
+        // Unregistered /api/* must be 404 JSON — never SPA HTML (prefix fence).
+        for path in ["/api/nope", "/api/sessions"] {
+            let resp = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "{path} must be 404, not SPA"
+            );
+            let ct = resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = resp.text().await.unwrap_or_default();
+            assert!(
+                !body.contains("Grok Build Web") && !body.contains("<!DOCTYPE html"),
+                "{path} must not return SPA HTML; ct={ct} body={body:?}"
+            );
+            assert!(
+                ct.contains("json") || body.contains("not_found"),
+                "{path} expected JSON 404, ct={ct} body={body:?}"
+            );
+        }
+
+        // Non-exact /ws/* must not be SPA HTML either.
+        let ws_extra = client
+            .get(format!("http://{addr}/ws/nope"))
+            .send()
+            .await
+            .expect("GET /ws/nope");
+        assert_eq!(ws_extra.status(), StatusCode::NOT_FOUND);
+        let ws_extra_body = ws_extra.text().await.unwrap_or_default();
+        assert!(
+            !ws_extra_body.contains("Grok Build Web"),
+            "/ws/nope must not return SPA HTML: {ws_extra_body:?}"
+        );
 
         // Unauthenticated /ws must still fail with UI enabled (not HTML/200).
         let bare_ws = connect_async(&format!("ws://{addr}/ws")).await;
@@ -1373,6 +1396,131 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ui_servedir_spa_from_static_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><title>dist-ui</title><h1>Grok Build Web</h1><p>from-static-dir</p>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("app.js"), "console.log('dist');").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_config(addr, "test-secret-12");
+        config.enable_ui = true;
+        config.static_dir = Some(dir.path().to_path_buf());
+        let app = build_agent_router(&config, AgentConfig::default());
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        wait_ready(&client, addr).await;
+
+        let root = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("GET /");
+        assert!(root.status().is_success());
+        let root_body = root.text().await.unwrap_or_default();
+        assert!(
+            root_body.contains("from-static-dir"),
+            "ServeDir should serve index.html, got: {root_body:?}"
+        );
+
+        let asset = client
+            .get(format!("http://{addr}/app.js"))
+            .send()
+            .await
+            .expect("GET /app.js");
+        assert!(asset.status().is_success());
+        assert!(
+            asset.text().await.unwrap_or_default().contains("dist"),
+            "hashed/static assets must be served from dist"
+        );
+
+        // Missing path → SPA index (200), not 404 empty
+        let spa = client
+            .get(format!("http://{addr}/chat/42"))
+            .send()
+            .await
+            .expect("GET /chat/42");
+        assert!(spa.status().is_success());
+        assert!(
+            spa.text()
+                .await
+                .unwrap_or_default()
+                .contains("from-static-dir"),
+            "SPA fallback must serve index.html for unknown paths"
+        );
+
+        // /api and /ws still not shadowed
+        let health = client
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await
+            .expect("health");
+        assert!(health.status().is_success());
+        assert!(connect_async(&format!("ws://{addr}/ws")).await.is_err());
+
+        // ServeDir mode: unregistered /api/* still fenced (not index.html)
+        let api_miss = client
+            .get(format!("http://{addr}/api/nope"))
+            .send()
+            .await
+            .expect("GET /api/nope under ServeDir UI");
+        assert_eq!(api_miss.status(), StatusCode::NOT_FOUND);
+        let api_miss_body = api_miss.text().await.unwrap_or_default();
+        assert!(
+            !api_miss_body.contains("from-static-dir") && !api_miss_body.contains("<!DOCTYPE"),
+            "ServeDir SPA must not claim /api/*: {api_miss_body:?}"
+        );
+
+        handle.abort();
+    }
+
+    #[test]
+    fn reserved_prefix_helper_covers_api_and_ws() {
+        assert!(is_reserved_api_or_ws_path("/api"));
+        assert!(is_reserved_api_or_ws_path("/api/"));
+        assert!(is_reserved_api_or_ws_path("/api/health"));
+        assert!(is_reserved_api_or_ws_path("/api/sessions"));
+        assert!(is_reserved_api_or_ws_path("/ws"));
+        assert!(is_reserved_api_or_ws_path("/ws/"));
+        assert!(is_reserved_api_or_ws_path("/ws/extra"));
+        assert!(!is_reserved_api_or_ws_path("/"));
+        assert!(!is_reserved_api_or_ws_path("/session/abc"));
+        assert!(!is_reserved_api_or_ws_path("/index.html"));
+        assert!(!is_reserved_api_or_ws_path("/assets/app.js"));
+        // Do not over-fence lookalikes
+        assert!(!is_reserved_api_or_ws_path("/apiary"));
+        assert!(!is_reserved_api_or_ws_path("/wsocket"));
+    }
+
+    #[test]
+    fn resolve_ui_static_prefers_static_dir_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: "test-secret-12".into(),
+            allow_non_loopback: false,
+            min_secret_len: None,
+            enable_ui: true,
+            static_dir: Some(dir.path().to_path_buf()),
+        };
+        match resolve_ui_static_source(&cfg) {
+            UiStaticSource::Dir(p) => assert_eq!(p, dir.path()),
+            other => panic!("expected Dir, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1390,21 +1538,7 @@ mod tests {
             .unwrap();
         });
         let client = reqwest::Client::new();
-        // Wait for health first.
-        let mut delay = Duration::from_millis(5);
-        for _ in 0..40 {
-            if client
-                .get(format!("http://{addr}/api/health"))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false)
-            {
-                break;
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(100));
-        }
+        wait_ready(&client, addr).await;
         let status = client
             .get(format!("http://{addr}/"))
             .send()

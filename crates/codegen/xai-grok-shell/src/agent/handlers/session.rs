@@ -21,10 +21,7 @@ use crate::session::{
 /// `session_summary` so clients that only read that field show the same title
 /// as `display_title()` — including after a `/rename` that updated only
 /// `generated_title`. Mutates the response copy only; never persisted.
-///
-/// Shared with the REST thin session list (`agent::web::sessions`) so ACP and
-/// HTTP responses stay 1:1 on title fields.
-pub(crate) fn backfill_session_summary(summary: &mut Summary) {
+fn backfill_session_summary(summary: &mut Summary) {
     let display = summary.display_title().to_owned();
     if !display.is_empty() && display != summary.session_summary {
         summary.session_summary = display;

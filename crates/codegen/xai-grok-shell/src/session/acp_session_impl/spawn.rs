@@ -46,34 +46,6 @@ pub(crate) fn build_session_runtime() -> std::io::Result<tokio::runtime::Runtime
         .enable_all()
         .build()
 }
-/// Map workspace [`ClientType`] to the feedback-proxy enum used on live submit.
-///
-/// Pure helper so the Build Web interim mapping (Agent, never Web) is unit-testable.
-/// A dedicated proxy `BuildWeb` (or wiring workspace `feedback_label` through) is
-/// a follow-up; until then GrokBuildWeb reports as Agent so product/metrics do
-/// not attribute it as cloud `"web"`.
-pub(crate) fn feedback_proxy_client_type(
-    client_type: xai_grok_workspace::permission::ClientType,
-) -> prod_mc_cli_chat_proxy_types::feedback_types::ClientType {
-    use xai_grok_workspace::permission::ClientType;
-    match client_type {
-        ClientType::GrokTUI => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Tui,
-        ClientType::GrokWeb => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Web,
-        ClientType::Nebula => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Nebula,
-        ClientType::Extension => {
-            prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Extension
-        }
-        // Local Build SPA: never map to Web (cloud). Interim Agent until a
-        // dedicated feedback-proxy ClientType exists; workspace `feedback_label`
-        // remains `"build-web"` for callers that use it.
-        ClientType::Generic | ClientType::GrokBuildWeb => {
-            prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Agent
-        }
-        ClientType::Desktop => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Desktop,
-        ClientType::GrokPager => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Tui,
-    }
-}
-
 /// Building the session runtime under fd exhaustion must return `Err`, never
 /// panic (under `panic=abort` a panic kills every live session).
 ///
@@ -1183,7 +1155,17 @@ pub(crate) async fn spawn_session_actor(
         has_feedback_client = has_feedback_client,
         "Creating feedback manager"
     );
-    let feedback_client_type = feedback_proxy_client_type(client_type);
+    let feedback_client_type = match client_type {
+        ClientType::GrokTUI => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Tui,
+        ClientType::GrokWeb => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Web,
+        ClientType::Nebula => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Nebula,
+        ClientType::Extension => {
+            prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Extension
+        }
+        ClientType::Generic => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Agent,
+        ClientType::Desktop => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Desktop,
+        ClientType::GrokPager => prod_mc_cli_chat_proxy_types::feedback_types::ClientType::Tui,
+    };
     let user_cfg = feedback_flags.user;
     let feedback_config = FeedbackManagerConfig {
         feedback_enabled: feedback_flags.enabled,
@@ -2648,37 +2630,6 @@ mod resumed_prefix_fallback_tests {
         assert!(!resumed_prefix_carries_fallback_date(true, &with_date));
     }
 }
-#[cfg(test)]
-mod feedback_proxy_client_type_tests {
-    use super::feedback_proxy_client_type;
-    use prod_mc_cli_chat_proxy_types::feedback_types::ClientType as ProxyClientType;
-    use xai_grok_workspace::permission::ClientType;
-
-    #[test]
-    fn grok_build_web_maps_to_agent_never_web() {
-        let mapped = feedback_proxy_client_type(ClientType::GrokBuildWeb);
-        assert_eq!(
-            mapped,
-            ProxyClientType::Agent,
-            "interim: GrokBuildWeb uses Agent until a dedicated proxy variant exists"
-        );
-        assert_ne!(
-            mapped,
-            ProxyClientType::Web,
-            "GrokBuildWeb must never map to cloud Web for feedback telemetry"
-        );
-        // Contrast: cloud product still maps to Web.
-        assert_eq!(
-            feedback_proxy_client_type(ClientType::GrokWeb),
-            ProxyClientType::Web,
-        );
-        assert_eq!(
-            feedback_proxy_client_type(ClientType::Generic),
-            ProxyClientType::Agent,
-        );
-    }
-}
-
 #[cfg(test)]
 mod terminal_backend_select_tests {
     use super::{TerminalBackendKind, select_terminal_backend_kind};
