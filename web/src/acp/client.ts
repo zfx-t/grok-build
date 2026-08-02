@@ -22,6 +22,8 @@ import {
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcSuccess,
+  type LoadSessionParams,
+  type LoadSessionResult,
   type NewSessionParams,
   type NewSessionResult,
   type PromptParams,
@@ -44,6 +46,13 @@ export type ConnectionState =
   | "ready"
   | "error";
 
+export interface CloseInfo {
+  /** True when App/client called disconnect() deliberately. */
+  intentional: boolean;
+  code?: number;
+  reason?: string;
+}
+
 export interface AcpClientEvents {
   state: (state: ConnectionState) => void;
   sessionUpdate: (params: SessionNotificationParams) => void;
@@ -55,6 +64,8 @@ export interface AcpClientEvents {
   /** Any server→client request not handled by built-in handlers. */
   serverRequest: (req: JsonRpcRequest) => void;
   notification: (note: JsonRpcNotification) => void;
+  /** Fired when the WebSocket closes (after state → disconnected/error). */
+  close: (info: CloseInfo) => void;
   error: (err: Error) => void;
   raw: (msg: JsonRpcMessage) => void;
 }
@@ -81,6 +92,8 @@ export class AcpClient {
   private nextId = 1;
   private pending = new Map<string, Pending>();
   private state: ConnectionState = "disconnected";
+  /** Set true only by disconnect(); unexpected closes leave this false. */
+  private intentionalClose = false;
   private listeners: {
     [K in keyof AcpClientEvents]?: Set<AcpClientEvents[K]>;
   } = {};
@@ -126,7 +139,9 @@ export class AcpClient {
    * optionally authenticate with first auth method, leave session for caller.
    */
   async connect(opts: ConnectOptions): Promise<InitializeResult> {
-    this.disconnect();
+    // Tear down any prior socket without treating it as a user disconnect.
+    this.teardownSocket({ intentional: false, emitClose: false });
+    this.intentionalClose = false;
     this.setState("connecting");
 
     const base = opts.url ?? defaultWsUrl();
@@ -172,15 +187,27 @@ export class AcpClient {
         if (!settled) fail(new Error("WebSocket connection failed"));
       };
 
-      this.ws.onclose = () => {
+      this.ws.onclose = (ev) => {
+        const intentional = this.intentionalClose;
         this.ws = null;
         for (const [, p] of this.pending) {
           p.reject(new Error("WebSocket closed"));
         }
         this.pending.clear();
+        // Keep sessionId across unexpected drops so App can session/load on reconnect.
+        if (!intentional) {
+          /* sessionId retained */
+        } else {
+          this.sessionId = null;
+        }
         if (this.state !== "error") {
           this.setState("disconnected");
         }
+        this.emit("close", {
+          intentional,
+          code: ev.code,
+          reason: ev.reason,
+        });
         if (!settled) fail(new Error("WebSocket closed before initialize completed"));
       };
     });
@@ -196,11 +223,26 @@ export class AcpClient {
       }
     }
 
+    // After initialize (+ auth), host may drain queued RequestPermission /
+    // folder_trust reverse-RPCs (PR6a). Handlers must already be wired.
     this.setState("ready");
     return initResult;
   }
 
+  /**
+   * Intentional disconnect — clears sessionId and suppresses auto-reconnect.
+   */
   disconnect(): void {
+    this.intentionalClose = true;
+    this.teardownSocket({ intentional: true, emitClose: true });
+    this.sessionId = null;
+    this.setState("disconnected");
+  }
+
+  private teardownSocket(opts: {
+    intentional: boolean;
+    emitClose: boolean;
+  }): void {
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -214,11 +256,12 @@ export class AcpClient {
       this.ws = null;
     }
     for (const [, p] of this.pending) {
-      p.reject(new Error("disconnected"));
+      p.reject(new Error(opts.intentional ? "disconnected" : "WebSocket closed"));
     }
     this.pending.clear();
-    this.sessionId = null;
-    this.setState("disconnected");
+    if (opts.emitClose) {
+      this.emit("close", { intentional: opts.intentional });
+    }
   }
 
   private sendRaw(msg: object): void {
@@ -349,6 +392,19 @@ export class AcpClient {
       ...params,
     });
     this.sessionId = result.sessionId;
+    return result;
+  }
+
+  /**
+   * Resume an existing session after reconnect.
+   * Transcript arrives as session/update notifications; result is metadata only.
+   */
+  async loadSession(params: LoadSessionParams): Promise<LoadSessionResult> {
+    const result = await this.request<LoadSessionResult>(AcpMethods.sessionLoad, {
+      mcpServers: [],
+      ...params,
+    });
+    this.sessionId = params.sessionId;
     return result;
   }
 

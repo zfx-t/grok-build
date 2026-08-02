@@ -78,14 +78,16 @@ CI embed path (feature `web-ui`): build this package first so
 web/
   src/
     acp/
-      identity.ts      # grok-build-web constants
-      initialize.ts    # pure buildInitializeParams() (tested)
+      identity.ts              # grok-build-web constants
+      initialize.ts            # pure buildInitializeParams() (tested)
       initialize.test.ts
-      types.ts         # locked hand-written ACP types
-      client.ts        # WebSocket JSON-RPC client
-    App.tsx            # connect form + chat scrollback
+      permissionOptions.ts     # dynamic option label/kind helpers (tested)
+      permissionOptions.test.ts
+      types.ts                 # locked hand-written ACP types (+ session/load)
+      client.ts                # WebSocket JSON-RPC client
+    App.tsx                    # connect, chat, sheets, reconnect
     main.tsx
-  dist/                # vite build output (served by host)
+  dist/                        # vite build output (served by host)
   package.json
   vite.config.ts
 ```
@@ -95,10 +97,22 @@ web/
 - Browser: `ws(s)://host/ws?server-key=<secret>` (headers cannot be set).
 - Non-browser clients may use `Authorization: Bearer <secret>` instead.
 
+## Interactive UX (PR6b)
+
+| Surface | Behavior |
+|---------|----------|
+| Permission | Bottom sheet (mobile) / modal (desktop). Renders **server-provided** `options[]` only (`optionId` + `name`/`label` + `kind`). Responds with selected `optionId`. |
+| Folder trust | Sheet shows `cwd`, `workspace`, `configKinds`. Trust / Don't trust → `{ outcome: "trust" \| "reject" }`. |
+| Stop | Composer **Stop** → `session/cancel` notification. |
+| Reconnect | Unexpected WS drop → re-`initialize` → `session/load` active session (id in memory + `sessionStorage`). UI ready for PR6a drained reverse-RPCs. |
+
+Identity + folder-trust capability placement is covered by `npm test`
+(`initialize.test.ts`, `permissionOptions.test.ts`).
+
 ## MVP scope
 
-This PR: scaffold, ACP client, identity, connect + session/new + prompt +
-scrollback, minimal permission / folder-trust buttons.
+Scaffold + ACP client + identity + connect + session/new + session/load on
+reconnect + prompt + scrollback + dynamic permission / folder-trust sheets.
 
 Out of scope (later PRs): full SessionUpdate mapping table, pair tickets,
-rich permission modals, session list REST, reconnect drain UX.
+session list REST UI, CSP / mobile pair auth.

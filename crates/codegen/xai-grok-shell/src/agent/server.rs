@@ -8,8 +8,13 @@
 //! ensures that session actors (and any in-flight prompts) survive client
 //! disconnects — when a client reconnects and loads an existing session, ongoing
 //! work continues to stream to the new connection.
+//!
+//! Outbound allow-listed reverse RPCs (`RequestPermission`,
+//! `x.ai/folder_trust/request`) are held in a selective pending queue across
+//! disconnect so ask-mode / folder-trust survive mobile reconnect (KD11).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -45,6 +50,9 @@ use xai_acp_lib::{
 use crate::agent::config::{Config as AgentConfig, ModelEntry};
 use crate::agent::models::{ModelFetchAuth, prefetch_models_blocking};
 use crate::agent::mvp_agent::MvpAgent;
+use crate::agent::pending_client_rpc::{
+    self, PENDING_TTL_SWEEP_INTERVAL, PendingClientRpcRelay,
+};
 
 use indexmap::IndexMap;
 
@@ -53,13 +61,10 @@ pub const MIN_SECRET_LEN_LOOPBACK: usize = 12;
 /// Minimum serve secret length when binding a non-loopback address.
 pub const MIN_SECRET_LEN_NON_LOOPBACK: usize = 32;
 
-/// Swappable destination for the relay task.
+/// Shared relay state: current owner + selective pending client-RPC queue.
 ///
-/// Points at the current ACP connection's gateway sender. When no client is
-/// connected, the value is `None` and outbound messages are silently dropped
-/// (matching the old behaviour where the gateway channel's receiver was simply
-/// gone).
-type RelayDest = Rc<RefCell<Option<mpsc::UnboundedSender<AcpClientMessage>>>>;
+/// Lives on the agent `LocalSet` only (`Rc`/`RefCell`, not `Send`).
+type RelayState = Rc<RefCell<PendingClientRpcRelay>>;
 
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
@@ -480,42 +485,48 @@ async fn run_persistent_agent(
             .unwrap_or_else(crate::agent::init::exit_on_config_error),
     );
 
-    let relay_dest: RelayDest = Rc::new(RefCell::new(None));
+    // Selective pending client-RPC queue between the persistent gateway and
+    // per-connection GatewayReceiver (oneshots stay intact across reconnect).
+    let relay_state: RelayState = Rc::new(RefCell::new(PendingClientRpcRelay::new()));
 
-    // Relay task: reads from the persistent gateway channel and forwards to
-    // whichever ACP connection is currently active.
-    let relay_dest_for_task = relay_dest.clone();
+    // Relay task: forward (or queue allow-listed) messages to the current owner.
+    let relay_state_for_task = relay_state.clone();
     tokio::task::spawn_local(async move {
-        while let Some(msg) = gw_rx.recv().await {
-            let maybe_tx = relay_dest_for_task.borrow().clone();
-            if let Some(tx) = maybe_tx
-                && tx.send(msg).is_err()
-            {
-                // Connection's gateway receiver was dropped — clear it.
-                *relay_dest_for_task.borrow_mut() = None;
+        let mut ttl_sweep = tokio::time::interval(PENDING_TTL_SWEEP_INTERVAL);
+        ttl_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                maybe_msg = gw_rx.recv() => {
+                    match maybe_msg {
+                        Some(msg) => relay_state_for_task.borrow_mut().handle(msg),
+                        None => break, // persistent gateway closed
+                    }
+                }
+                _ = ttl_sweep.tick() => {
+                    relay_state_for_task
+                        .borrow_mut()
+                        .expire_due(std::time::Instant::now());
+                }
             }
-            // If no connection, the message (and its response_tx) is dropped.
-            // The caller (session actor) gets a send error which is already
-            // handled with `let _ = ...`.
         }
     });
 
     // Accept new connections in a loop
     while let Some(channels) = connection_rx.recv().await {
         info!("Agent thread: setting up new ACP connection (reconnect)");
-        setup_acp_connection(agent.clone(), channels, relay_dest.clone());
+        setup_acp_connection(agent.clone(), channels, relay_state.clone());
     }
 
     info!("Agent thread: connection channel closed, exiting");
 }
 
 /// Set up a new ACP connection for a WebSocket connection, reusing the existing
-/// MvpAgent. The relay destination is updated so that session actor notifications
-/// flow to the new client.
+/// MvpAgent. The relay owner is updated so session actor notifications flow to
+/// the new client; pending allow-listed reverse RPCs drain after `initialize`.
 fn setup_acp_connection(
     agent: Rc<MvpAgent>,
     channels: NewConnectionChannels,
-    relay_dest: RelayDest,
+    relay_state: RelayState,
 ) {
     let NewConnectionChannels {
         mut from_ws_rx,
@@ -533,8 +544,8 @@ fn setup_acp_connection(
     // The relay task will forward persistent-channel messages here.
     let (conn_gw_tx, conn_gw_rx) = tokio::sync::mpsc::unbounded_channel::<AcpClientMessage>();
 
-    // Point the relay at this new connection's channel
-    *relay_dest.borrow_mut() = Some(conn_gw_tx);
+    // Supersede previous owner; queue is retained until initialize completes.
+    let owner_gen = relay_state.borrow_mut().set_owner(conn_gw_tx);
 
     // Create new ACP connection reusing the same MvpAgent (via Rc clone).
     // `Agent` is implemented for `Rc<T: Agent>` so this works.
@@ -548,7 +559,17 @@ fn setup_acp_connection(
             .run(),
     );
 
-    // Task: Forward WS messages → agent (incoming ACP bytes)
+    // Track in-flight `initialize` request ids so we can mark interactive_ready
+    // (and drain the pending queue) once the agent answers.
+    let pending_init_ids: Rc<RefCell<HashSet<serde_json::Value>>> =
+        Rc::new(RefCell::new(HashSet::new()));
+
+    // Task: Forward WS messages → agent (incoming ACP bytes).
+    // Clear owner on ingress EOF so allow-listed RPCs park immediately rather
+    // than racing into a dying GatewayReceiver while handle_io is still winding
+    // down (handle_io clear remains as a backstop).
+    let pending_init_ids_in = pending_init_ids.clone();
+    let relay_state_in = relay_state.clone();
     tokio::task::spawn_local(async move {
         while let Some(msg) = from_ws_rx.recv().await {
             // Log messages that lack both `id` and `method` — the ACP layer
@@ -563,6 +584,9 @@ fn setup_acp_connection(
                     "incoming WS message has neither id nor method"
                 );
             }
+            if let Some(id) = pending_client_rpc::initialize_request_id(&msg) {
+                pending_init_ids_in.borrow_mut().insert(id);
+            }
             if agent_read_tx.write_all(msg.as_bytes()).await.is_err() {
                 break;
             }
@@ -570,13 +594,15 @@ fn setup_acp_connection(
                 break;
             }
         }
-        // WS disconnected — the simplex writer is dropped, causing `handle_io`
-        // to complete. The GatewayReceiver for this connection will also stop.
-        // But the MvpAgent and session actors stay alive, ready for the next
-        // connection.
+        // WS ingress closed — park allow-listed reverse RPCs now.
+        relay_state_in.borrow_mut().clear_owner_if_gen(owner_gen);
+        // Simplex writer drop causes handle_io to complete; MvpAgent stays alive.
     });
 
-    // Task: Forward agent messages → WS (outgoing ACP bytes)
+    // Task: Forward agent messages → WS (outgoing ACP bytes); mark ready on
+    // successful initialize *result* so queued reverse RPCs can drain.
+    let relay_state_out = relay_state.clone();
+    let pending_init_ids_out = pending_init_ids;
     tokio::task::spawn_local(async move {
         let mut reader = BufReader::new(agent_write_rx);
         let mut line = String::new();
@@ -587,8 +613,21 @@ fn setup_acp_connection(
                 Ok(0) => break,
                 Ok(_) => {
                     let msg = line.trim_end_matches(['\r', '\n']);
-                    if !msg.is_empty() && to_ws_tx.send(msg.to_string()).is_err() {
-                        break;
+                    if !msg.is_empty() {
+                        // Only a successful initialize result returns true;
+                        // error responses clear the pending id without draining.
+                        if pending_client_rpc::take_initialize_response_id(
+                            msg,
+                            &mut pending_init_ids_out.borrow_mut(),
+                        ) {
+                            relay_state_out.borrow_mut().mark_interactive_ready(owner_gen);
+                        }
+                        if to_ws_tx.send(msg.to_string()).is_err() {
+                            // Egress dead — clear owner so subsequent allow-listed
+                            // RPCs park instead of forwarding into a dead path.
+                            relay_state_out.borrow_mut().clear_owner_if_gen(owner_gen);
+                            break;
+                        }
                     }
                 }
                 Err(_) => break,
@@ -598,9 +637,13 @@ fn setup_acp_connection(
 
     // Run the ACP IO handler — fire-and-forget since we don't block the
     // connection loop. It completes when the WS disconnects.
+    let relay_state_done = relay_state;
     tokio::task::spawn_local(async move {
         let _ = handle_io.await;
         info!("ACP connection IO handler completed");
+        // Backstop: if this generation is still current, clear the owner so
+        // subsequent allow-listed reverse RPCs park in the queue.
+        relay_state_done.borrow_mut().clear_owner_if_gen(owner_gen);
     });
 }
 

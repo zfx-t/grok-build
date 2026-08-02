@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AcpClient, type ConnectionState } from "./acp/client";
 import { CLIENT_IDENTIFIER } from "./acp/identity";
+import {
+  normalizePermissionOptions,
+  optionButtonClass,
+  optionLabel,
+  permissionToolTitle,
+} from "./acp/permissionOptions";
 import type {
   ContentBlock,
   FolderTrustRequestParams,
@@ -11,21 +17,45 @@ import type {
 } from "./acp/types";
 import "./App.css";
 
-type MsgRole = "user" | "agent" | "thought" | "tool" | "system" | "permission" | "trust";
+type MsgRole =
+  | "user"
+  | "agent"
+  | "thought"
+  | "tool"
+  | "system"
+  | "permission"
+  | "trust";
 
 interface ChatMessage {
   id: string;
   role: MsgRole;
   text: string;
-  /** Pending interactive RPC (permission / folder trust). */
-  pendingId?: JsonRpcId;
-  options?: PermissionOption[];
-  trustParams?: FolderTrustRequestParams;
   resolved?: boolean;
 }
 
+/** Interactive reverse-RPC queued for bottom-sheet UI (FIFO). */
+type InteractivePrompt =
+  | {
+      type: "permission";
+      rpcId: JsonRpcId;
+      params: RequestPermissionParams;
+      chatMsgId: string;
+      options: PermissionOption[];
+    }
+  | {
+      type: "trust";
+      rpcId: JsonRpcId;
+      params: FolderTrustRequestParams;
+      chatMsgId: string;
+    };
+
 /** Persist non-secret connect prefs only (never the serve secret). */
 const PREFS_KEY = "grok-build-web.connect.prefs";
+/** Remember last active session id for reconnect resume (non-secret). */
+const SESSION_KEY = "grok-build-web.active.session";
+
+const RECONNECT_BASE_MS = 800;
+const RECONNECT_MAX_MS = 12_000;
 
 function loadPrefs(): { cwd: string; wsUrl: string } {
   try {
@@ -62,6 +92,34 @@ function savePrefs(cwd: string, wsUrl: string): void {
   }
 }
 
+function loadStoredSession(): { sessionId: string; cwd: string } | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as { sessionId?: string; cwd?: string };
+    if (v.sessionId && v.cwd) return { sessionId: v.sessionId, cwd: v.cwd };
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function saveStoredSession(sessionId: string, cwd: string): void {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ sessionId, cwd }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearStoredSession(): void {
+  try {
+    sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 function textFromContent(content: ContentBlock | undefined): string {
   if (!content) return "";
   if (content.type === "text" && typeof content.text === "string") {
@@ -90,10 +148,11 @@ export default function App() {
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [promptQueue, setPromptQueue] = useState<InteractivePrompt[]>([]);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const clientRef = useRef<AcpClient | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  /** Track open agent message for chunk append. */
   const agentStreamIdRef = useRef<string | null>(null);
   const thoughtStreamIdRef = useRef<string | null>(null);
   /**
@@ -101,6 +160,31 @@ export default function App() {
    * `user_message_chunk` echoes to avoid double rows (full mapping is PR7).
    */
   const skipUserEchoRef = useRef(false);
+  /** Suppress auto-reconnect after explicit Disconnect. */
+  const intentionalDisconnectRef = useRef(false);
+  const reconnectInFlightRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const cwdRef = useRef(cwd);
+  const serverKeyRef = useRef(serverKey);
+  const wsUrlRef = useRef(wsUrl);
+
+  // Latest reconnect scheduler (avoid stale closures in WS close handlers).
+  const onUnexpectedCloseRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+  useEffect(() => {
+    cwdRef.current = cwd;
+  }, [cwd]);
+  useEffect(() => {
+    serverKeyRef.current = serverKey;
+  }, [serverKey]);
+  useEffect(() => {
+    wsUrlRef.current = wsUrl;
+  }, [wsUrl]);
 
   const pushMsg = useCallback((msg: Omit<ChatMessage, "id"> & { id?: string }) => {
     const full: ChatMessage = { id: msg.id ?? uid(), ...msg };
@@ -114,12 +198,18 @@ export default function App() {
     );
   }, []);
 
+  const clearInteractiveQueue = useCallback(() => {
+    setPromptQueue([]);
+  }, []);
+
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  }, [messages, promptQueue]);
 
   useEffect(() => {
     return () => {
+      intentionalDisconnectRef.current = true;
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       clientRef.current?.disconnect();
     };
   }, []);
@@ -160,7 +250,6 @@ export default function App() {
             }
             return;
           }
-          // user_message_chunk — host echo of our prompt; skip if we already rendered it.
           if (skipUserEchoRef.current) {
             skipUserEchoRef.current = false;
             return;
@@ -186,27 +275,31 @@ export default function App() {
 
       client.on("requestPermission", (id, params: RequestPermissionParams) => {
         agentStreamIdRef.current = null;
-        const title = params.toolCall?.title ?? params.toolCall?.toolCallId ?? "tool";
-        pushMsg({
+        const title = permissionToolTitle(params);
+        const options = normalizePermissionOptions(params.options);
+        const chatMsgId = pushMsg({
           role: "permission",
           text: `Permission required: ${title}`,
-          pendingId: id,
-          options: params.options ?? [],
         });
+        setPromptQueue((q) => [
+          ...q,
+          { type: "permission", rpcId: id, params, chatMsgId, options },
+        ]);
       });
 
       client.on("folderTrust", (id, params: FolderTrustRequestParams) => {
         agentStreamIdRef.current = null;
-        pushMsg({
+        const chatMsgId = pushMsg({
           role: "trust",
-          text: `Trust workspace?\ncwd: ${params.cwd}\nworkspace: ${params.workspace}`,
-          pendingId: id,
-          trustParams: params,
+          text: `Folder trust: ${params.cwd}`,
         });
+        setPromptQueue((q) => [
+          ...q,
+          { type: "trust", rpcId: id, params, chatMsgId },
+        ]);
       });
 
       client.on("serverRequest", (req) => {
-        // MVP: auto-cancel unknown reverse-RPCs so the agent is not left hanging.
         if (req.id !== undefined) {
           client.respondError(
             req.id,
@@ -219,51 +312,186 @@ export default function App() {
           text: `Unhandled server request: ${req.method}`,
         });
       });
+
+      client.on("close", (info) => {
+        if (info.intentional || intentionalDisconnectRef.current) return;
+        // Unexpected drop: clear local pending UI (server re-drains after init).
+        clearInteractiveQueue();
+        setStreaming(false);
+        setBusy(false);
+        onUnexpectedCloseRef.current();
+      });
     },
-    [appendTo, pushMsg],
+    [appendTo, clearInteractiveQueue, pushMsg],
   );
 
-  const handleConnect = async () => {
-    setError(null);
-    setBusy(true);
-    try {
-      // Never persist the serve secret; only non-secret prefs.
-      savePrefs(cwd, wsUrl);
+  const establishSession = useCallback(
+    async (client: AcpClient, mode: "new" | "resume") => {
+      const workCwd = cwdRef.current.trim() || "/tmp";
+      const knownId = sessionIdRef.current;
 
-      const client = new AcpClient();
-      clientRef.current?.disconnect();
-      clientRef.current = client;
-      wireClient(client);
+      if (mode === "resume" && knownId) {
+        try {
+          await client.loadSession({
+            sessionId: knownId,
+            cwd: workCwd,
+            mcpServers: [],
+          });
+          setSessionId(knownId);
+          client.sessionId = knownId;
+          saveStoredSession(knownId, workCwd);
+          pushMsg({
+            role: "system",
+            text: `Resumed session ${knownId} (cwd=${workCwd}). Ready for drained permission/trust RPCs.`,
+          });
+          return;
+        } catch (e) {
+          pushMsg({
+            role: "system",
+            text: `session/load failed (${e instanceof Error ? e.message : String(e)}); creating new session…`,
+          });
+        }
+      }
 
-      await client.connect({
-        serverKey,
-        url: wsUrl.trim() || undefined,
-      });
-
-      pushMsg({
-        role: "system",
-        text: `Connected as ${CLIENT_IDENTIFIER}. Creating session…`,
-      });
-
-      const workCwd = cwd.trim() || "/tmp";
       const sess = await client.newSession({ cwd: workCwd, mcpServers: [] });
       setSessionId(sess.sessionId);
+      sessionIdRef.current = sess.sessionId;
+      saveStoredSession(sess.sessionId, workCwd);
       pushMsg({
         role: "system",
         text: `Session ${sess.sessionId} ready (cwd=${workCwd}).`,
       });
+    },
+    [pushMsg],
+  );
+
+  const connectInternal = useCallback(
+    async (mode: "new" | "resume") => {
+      const key = serverKeyRef.current.trim();
+      if (!key) throw new Error("Server secret required");
+
+      savePrefs(cwdRef.current, wsUrlRef.current);
+
+      // Tear down previous client: its disconnect() is intentional so close
+      // handlers do not schedule another reconnect loop.
+      const prev = clientRef.current;
+      if (prev) {
+        prev.disconnect();
+      }
+
+      const client = new AcpClient();
+      clientRef.current = client;
+      wireClient(client);
+
+      await client.connect({
+        serverKey: key,
+        url: wsUrlRef.current.trim() || undefined,
+      });
+
+      // Host may drain queued RequestPermission / folder_trust right after
+      // initialize (PR6a). Handlers are already wired above.
+      await establishSession(client, mode);
+    },
+    [establishSession, wireClient],
+  );
+
+  const scheduleReconnect = useCallback(() => {
+    if (intentionalDisconnectRef.current) return;
+    if (!serverKeyRef.current.trim()) return;
+    if (reconnectInFlightRef.current) return;
+    if (reconnectTimerRef.current) return;
+
+    const attempt = reconnectAttemptRef.current;
+    const delay = Math.min(
+      RECONNECT_MAX_MS,
+      RECONNECT_BASE_MS * Math.pow(2, Math.min(attempt, 4)),
+    );
+    setReconnecting(true);
+    pushMsg({
+      role: "system",
+      text: `Connection lost — reconnecting in ${Math.round(delay / 100) / 10}s…`,
+    });
+
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void (async () => {
+        if (intentionalDisconnectRef.current) {
+          setReconnecting(false);
+          return;
+        }
+        reconnectInFlightRef.current = true;
+        reconnectAttemptRef.current += 1;
+        try {
+          if (!sessionIdRef.current) {
+            const stored = loadStoredSession();
+            if (stored) {
+              sessionIdRef.current = stored.sessionId;
+              if (!cwdRef.current.trim()) {
+                setCwd(stored.cwd);
+                cwdRef.current = stored.cwd;
+              }
+            }
+          }
+          await connectInternal("resume");
+          reconnectAttemptRef.current = 0;
+          setReconnecting(false);
+          setError(null);
+          pushMsg({ role: "system", text: "Reconnected." });
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+          setReconnecting(false);
+          reconnectInFlightRef.current = false;
+          scheduleReconnect();
+          return;
+        } finally {
+          reconnectInFlightRef.current = false;
+        }
+      })();
+    }, delay);
+  }, [connectInternal, pushMsg]);
+
+  onUnexpectedCloseRef.current = scheduleReconnect;
+
+  const handleConnect = async () => {
+    setError(null);
+    setBusy(true);
+    intentionalDisconnectRef.current = false;
+    reconnectAttemptRef.current = 0;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    try {
+      // Fresh connect always creates a new session.
+      sessionIdRef.current = null;
+      await connectInternal("new");
+      pushMsg({
+        role: "system",
+        text: `Connected as ${CLIENT_IDENTIFIER}.`,
+      });
+      setReconnecting(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setSessionId(null);
+      sessionIdRef.current = null;
     } finally {
       setBusy(false);
     }
   };
 
   const handleDisconnect = () => {
+    intentionalDisconnectRef.current = true;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    setReconnecting(false);
+    clearInteractiveQueue();
     clientRef.current?.disconnect();
     clientRef.current = null;
     setSessionId(null);
+    sessionIdRef.current = null;
+    clearStoredSession();
     agentStreamIdRef.current = null;
     thoughtStreamIdRef.current = null;
     pushMsg({ role: "system", text: "Disconnected." });
@@ -304,33 +532,45 @@ export default function App() {
 
   const handleCancel = () => {
     clientRef.current?.cancel();
-    pushMsg({ role: "system", text: "Cancel sent." });
+    pushMsg({ role: "system", text: "Cancel sent (session/cancel)." });
   };
 
-  const resolvePermission = (msgId: string, pendingId: JsonRpcId, optionId: string) => {
-    clientRef.current?.selectPermission(pendingId, optionId);
+  const resolvePermission = (optionId: string) => {
+    const active = promptQueue[0];
+    if (!active || active.type !== "permission" || !clientRef.current) return;
+    clientRef.current.selectPermission(active.rpcId, optionId);
     setMessages((prev) =>
       prev.map((m) =>
-        m.id === msgId
-          ? { ...m, resolved: true, text: `${m.text}\n→ selected ${optionId}` }
+        m.id === active.chatMsgId
+          ? {
+              ...m,
+              resolved: true,
+              text: `${m.text}\n→ selected ${optionId}`,
+            }
           : m,
       ),
     );
+    setPromptQueue((q) => q.slice(1));
   };
 
-  const resolveTrust = (msgId: string, pendingId: JsonRpcId, outcome: "trust" | "reject") => {
-    clientRef.current?.respondFolderTrust(pendingId, outcome);
+  const resolveTrust = (outcome: "trust" | "reject") => {
+    const active = promptQueue[0];
+    if (!active || active.type !== "trust" || !clientRef.current) return;
+    clientRef.current.respondFolderTrust(active.rpcId, outcome);
     setMessages((prev) =>
       prev.map((m) =>
-        m.id === msgId
+        m.id === active.chatMsgId
           ? { ...m, resolved: true, text: `${m.text}\n→ ${outcome}` }
           : m,
       ),
     );
+    setPromptQueue((q) => q.slice(1));
   };
 
   const connected = state === "ready" || state === "initialized" || state === "open";
   const canChat = Boolean(sessionId) && state === "ready";
+  const activePrompt = promptQueue[0] ?? null;
+  const queueDepth = promptQueue.length;
 
   return (
     <div className="app">
@@ -341,8 +581,12 @@ export default function App() {
             clientIdentifier=<code>{CLIENT_IDENTIFIER}</code>
           </div>
         </div>
-        <span className="status-pill" data-ok={connected ? "true" : "false"}>
-          {state}
+        <span
+          className="status-pill"
+          data-ok={connected ? "true" : "false"}
+          data-reconnect={reconnecting ? "true" : "false"}
+        >
+          {reconnecting ? "reconnecting" : state}
           {sessionId ? ` · ${sessionId.slice(0, 8)}…` : ""}
         </span>
       </header>
@@ -385,7 +629,7 @@ export default function App() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || !serverKey.trim() || connected}
+              disabled={busy || !serverKey.trim() || connected || reconnecting}
               onClick={() => void handleConnect()}
             >
               Connect &amp; new session
@@ -393,7 +637,7 @@ export default function App() {
             <button
               type="button"
               className="btn"
-              disabled={!connected}
+              disabled={!connected && !reconnecting}
               onClick={handleDisconnect}
             >
               Disconnect
@@ -402,9 +646,10 @@ export default function App() {
           <p className="hint">
             Auth uses <code>?server-key=</code> (browsers cannot set WS
             Authorization headers). Serve secret is kept in memory only — cwd /
-            WS URL prefs may be saved locally. Host: <code>grok web</code> or{" "}
-            <code>agent serve --ui</code>. Dev proxy: Vite →{" "}
-            <code>127.0.0.1:2419</code>.
+            WS URL prefs may be saved locally. On unexpected WS drop the SPA
+            re-initializes and <code>session/load</code>s the active session so
+            PR6a can drain pending permission / folder-trust RPCs. Host:{" "}
+            <code>grok web</code> or <code>agent serve --ui</code>.
           </p>
         </div>
         {error ? <div className="error-banner">{error}</div> : null}
@@ -415,47 +660,14 @@ export default function App() {
           {messages.length === 0 ? (
             <p className="empty">
               Connect with the host serve secret, then chat. Text updates stream
-              via <code>session/update</code>.
+              via <code>session/update</code>. Permission and folder-trust
+              prompts open as a bottom sheet.
             </p>
           ) : (
             messages.map((m) => (
               <div key={m.id} className={`msg ${m.role}`}>
                 <div className="role">{m.role}</div>
                 <div className="body">{m.text}</div>
-                {m.role === "permission" && m.pendingId !== undefined && !m.resolved ? (
-                  <div className="actions">
-                    {(m.options ?? []).map((opt) => (
-                      <button
-                        key={opt.optionId}
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() =>
-                          resolvePermission(m.id, m.pendingId!, opt.optionId)
-                        }
-                      >
-                        {opt.name}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-                {m.role === "trust" && m.pendingId !== undefined && !m.resolved ? (
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => resolveTrust(m.id, m.pendingId!, "trust")}
-                    >
-                      Trust
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => resolveTrust(m.id, m.pendingId!, "reject")}
-                    >
-                      Don&apos;t trust
-                    </button>
-                  </div>
-                ) : null}
               </div>
             ))
           )}
@@ -487,11 +699,117 @@ export default function App() {
             className="btn"
             disabled={!canChat || !streaming}
             onClick={handleCancel}
+            title="session/cancel"
           >
             Stop
           </button>
         </div>
       </section>
+
+      {activePrompt ? (
+        <div className="sheet-backdrop" role="presentation">
+          <div
+            className="sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sheet-title"
+          >
+            <div className="sheet-handle" aria-hidden="true" />
+            {queueDepth > 1 ? (
+              <div className="sheet-queue">{queueDepth} pending prompts</div>
+            ) : null}
+
+            {activePrompt.type === "permission" ? (
+              <>
+                <h2 id="sheet-title" className="sheet-title">
+                  Permission required
+                </h2>
+                <p className="sheet-lead">
+                  {permissionToolTitle(activePrompt.params)}
+                </p>
+                {activePrompt.params.toolCall?.kind ? (
+                  <p className="sheet-meta">
+                    kind:{" "}
+                    <code>{String(activePrompt.params.toolCall.kind)}</code>
+                  </p>
+                ) : null}
+                <div className="sheet-actions">
+                  {activePrompt.options.length === 0 ? (
+                    <p className="sheet-empty-opts">
+                      Host sent no options — cannot decide.
+                    </p>
+                  ) : (
+                    activePrompt.options.map((opt) => (
+                      <button
+                        key={opt.optionId}
+                        type="button"
+                        className={optionButtonClass(opt.kind)}
+                        data-option-id={opt.optionId}
+                        data-option-kind={opt.kind}
+                        onClick={() => resolvePermission(opt.optionId)}
+                      >
+                        {optionLabel(opt)}
+                      </button>
+                    ))
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <h2 id="sheet-title" className="sheet-title">
+                  Trust this folder?
+                </h2>
+                <dl className="trust-fields">
+                  <div>
+                    <dt>cwd</dt>
+                    <dd>
+                      <code>{activePrompt.params.cwd}</code>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>workspace</dt>
+                    <dd>
+                      <code>{activePrompt.params.workspace}</code>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>configKinds</dt>
+                    <dd>
+                      {(activePrompt.params.configKinds ?? []).length > 0 ? (
+                        <ul className="chip-list">
+                          {(activePrompt.params.configKinds ?? []).map((k) => (
+                            <li key={k} className="chip">
+                              {k}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="sheet-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => resolveTrust("trust")}
+                  >
+                    Trust
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => resolveTrust("reject")}
+                  >
+                    Don&apos;t trust
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

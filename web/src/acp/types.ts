@@ -2,9 +2,9 @@
  * Hand-written, locked ACP JSON-RPC types for Grok Build Web.
  *
  * No codegen. Shapes mirror agent-client-protocol 0.10.x (schema ~0.11)
- * camelCase wire format. Only methods needed for the MVP chat path:
- * initialize, session/new, session/prompt, session/update,
- * session/request_permission (+ minimal folder trust reverse-RPC).
+ * camelCase wire format. Methods for the MVP chat path:
+ * initialize, session/new, session/load, session/prompt, session/update,
+ * session/request_permission, session/cancel, x.ai/folder_trust/request.
  *
  * When upgrading the host ACP crate, review this file and adjust.
  */
@@ -171,6 +171,26 @@ export interface NewSessionResult {
   _meta?: AcpMeta;
 }
 
+// ── session/load (reconnect / resume) ──────────────────────────────────────
+
+/**
+ * Resume an existing session after reconnect.
+ * Wire: sessionId + cwd + mcpServers (same shape as session/new + id).
+ * History is replayed as session/update notifications before the result.
+ */
+export interface LoadSessionParams {
+  sessionId: string;
+  cwd: string;
+  mcpServers?: unknown[];
+  _meta?: AcpMeta;
+}
+
+export interface LoadSessionResult {
+  modes?: unknown;
+  configOptions?: unknown;
+  _meta?: AcpMeta;
+}
+
 // ── session/prompt ─────────────────────────────────────────────────────────
 
 export interface PromptParams {
@@ -236,7 +256,13 @@ export type PermissionOptionKind =
 
 export interface PermissionOption {
   optionId: string;
+  /** Human-readable label (ACP field name). */
   name: string;
+  /**
+   * Optional alternate label some hosts may send.
+   * UI prefers `label` then `name` then `optionId` — never hardcode option text.
+   */
+  label?: string;
   kind: PermissionOptionKind;
   _meta?: AcpMeta;
 }
@@ -291,6 +317,7 @@ export const AcpMethods = {
   initialize: "initialize",
   authenticate: "authenticate",
   sessionNew: "session/new",
+  sessionLoad: "session/load",
   sessionPrompt: "session/prompt",
   sessionCancel: "session/cancel",
   sessionUpdate: "session/update",
