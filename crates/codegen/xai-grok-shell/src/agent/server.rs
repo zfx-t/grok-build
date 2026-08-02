@@ -618,8 +618,12 @@ fn setup_acp_connection(
     let pending_init_ids: Rc<RefCell<HashSet<serde_json::Value>>> =
         Rc::new(RefCell::new(HashSet::new()));
 
-    // Task: Forward WS messages → agent (incoming ACP bytes)
+    // Task: Forward WS messages → agent (incoming ACP bytes).
+    // Clear owner on ingress EOF so allow-listed RPCs park immediately rather
+    // than racing into a dying GatewayReceiver while handle_io is still winding
+    // down (handle_io clear remains as a backstop).
     let pending_init_ids_in = pending_init_ids.clone();
+    let relay_state_in = relay_state.clone();
     tokio::task::spawn_local(async move {
         while let Some(msg) = from_ws_rx.recv().await {
             // Log messages that lack both `id` and `method` — the ACP layer
@@ -644,14 +648,13 @@ fn setup_acp_connection(
                 break;
             }
         }
-        // WS disconnected — the simplex writer is dropped, causing `handle_io`
-        // to complete. The GatewayReceiver for this connection will also stop.
-        // But the MvpAgent and session actors stay alive, ready for the next
-        // connection.
+        // WS ingress closed — park allow-listed reverse RPCs now.
+        relay_state_in.borrow_mut().clear_owner_if_gen(owner_gen);
+        // Simplex writer drop causes handle_io to complete; MvpAgent stays alive.
     });
 
     // Task: Forward agent messages → WS (outgoing ACP bytes); mark ready on
-    // initialize response so queued reverse RPCs can drain.
+    // successful initialize *result* so queued reverse RPCs can drain.
     let relay_state_out = relay_state.clone();
     let pending_init_ids_out = pending_init_ids;
     tokio::task::spawn_local(async move {
@@ -665,6 +668,8 @@ fn setup_acp_connection(
                 Ok(_) => {
                     let msg = line.trim_end_matches(['\r', '\n']);
                     if !msg.is_empty() {
+                        // Only a successful initialize result returns true;
+                        // error responses clear the pending id without draining.
                         if pending_client_rpc::take_initialize_response_id(
                             msg,
                             &mut pending_init_ids_out.borrow_mut(),
@@ -672,6 +677,9 @@ fn setup_acp_connection(
                             relay_state_out.borrow_mut().mark_interactive_ready(owner_gen);
                         }
                         if to_ws_tx.send(msg.to_string()).is_err() {
+                            // Egress dead — clear owner so subsequent allow-listed
+                            // RPCs park instead of forwarding into a dead path.
+                            relay_state_out.borrow_mut().clear_owner_if_gen(owner_gen);
                             break;
                         }
                     }
@@ -687,8 +695,8 @@ fn setup_acp_connection(
     tokio::task::spawn_local(async move {
         let _ = handle_io.await;
         info!("ACP connection IO handler completed");
-        // If this generation is still current, clear the owner so subsequent
-        // allow-listed reverse RPCs park in the queue instead of failing send.
+        // Backstop: if this generation is still current, clear the owner so
+        // subsequent allow-listed reverse RPCs park in the queue.
         relay_state_done.borrow_mut().clear_owner_if_gen(owner_gen);
     });
 }
