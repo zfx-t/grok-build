@@ -63,10 +63,10 @@ fn apply_agent_endpoint_args(
     agent_args: &xai_grok_pager::app::AgentArgs,
     config: &mut AgentConfig,
 ) {
-    if let Some(v) = &agent_args.cli_chat_proxy_base_url {
+    if let Some(v) = &agent_args.common.cli_chat_proxy_base_url {
         config.endpoints.cli_chat_proxy_base_url = Some(v.clone());
     }
-    if let Some(v) = &agent_args.xai_api_base_url {
+    if let Some(v) = &agent_args.common.xai_api_base_url {
         config.endpoints.xai_api_base_url = v.clone();
     }
 }
@@ -1137,13 +1137,14 @@ async fn run_agent_command(
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
     let mut agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {}", e))?;
-    agent_config.default_model_override = agent_args.model.clone();
+    agent_config.default_model_override = agent_args.common.model.clone();
     agent_config.reasoning_effort_override = agent_args
+        .common
         .reasoning_effort
         .as_deref()
         .and_then(xai_grok_shell::sampling::types::parse_canonical_effort_token);
     let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
-        agent_args.yolo,
+        agent_args.common.yolo,
         permission_mode_flag.as_deref(),
         None,
     );
@@ -1152,16 +1153,17 @@ async fn run_agent_command(
     }
     agent_config.default_yolo_mode = launch_yolo.yolo;
     agent_config.default_auto_mode = xai_grok_shell::util::config::effective_auto_for_launch(
-        agent_args.yolo,
+        agent_args.common.yolo,
         permission_mode_flag.as_deref(),
         None,
     );
     agent_config.agent_profile_path = agent_args
+        .common
         .agent_profile
         .as_deref()
         .map(resolve_agent_profile_path);
     agent_config.client_version = Some(PAGER_CLIENT_VERSION.to_string());
-    if is_leader && !agent_args.plugin_dirs.is_empty() {
+    if is_leader && !agent_args.common.plugin_dirs.is_empty() {
         eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
     } else {
         agent_config.plugins.cli_plugin_dirs = agent_args.canonical_plugin_dirs();
@@ -1193,8 +1195,8 @@ async fn run_agent_command(
         policy_disable_reason,
         disabled_by_confinement,
     } = resolve_leader_mode(
-        agent_args.leader,
-        agent_args.no_leader,
+        agent_args.common.leader,
+        agent_args.common.no_leader,
         &raw_config,
         remote_settings.as_ref(),
         leader_eligible,
@@ -1234,7 +1236,7 @@ async fn run_agent_command(
         tracing::debug!("stdio auto-update skipped: not the managed install");
     }
     if use_leader {
-        if !agent_args.plugin_dirs.is_empty() {
+        if !agent_args.common.plugin_dirs.is_empty() {
             eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
         }
         use std::sync::Arc;
@@ -1421,12 +1423,19 @@ async fn run_agent_command(
             apply_headless_args_to_config(&a, &mut agent_config);
             run_headless(
                 &agent_config,
-                agent_args.reauthenticate,
+                agent_args.common.reauthenticate,
                 agent_memory_config,
             )
             .await
         }
         Some(AgentCmd::Serve(a)) => {
+            // Serve-local --cwd (command-local; not top-level global) chdirs after
+            // optional top-level `grok --cwd` so trailing `web --cwd` / `serve --cwd` wins.
+            if let Some(ref cwd) = a.cwd {
+                std::env::set_current_dir(cwd).map_err(|e| {
+                    anyhow::anyhow!("Failed to set working directory to {:?}: {}", cwd, e)
+                })?;
+            }
             let mut agent_config = agent_config.clone();
             apply_headless_args_to_config(&a.headless, &mut agent_config);
             let auto_generated = !a.secret_is_user_supplied();
@@ -1514,7 +1523,7 @@ async fn run_agent_command(
             apply_headless_args_to_config(&agent_args.headless, &mut agent_config);
             run_headless(
                 &agent_config,
-                agent_args.reauthenticate,
+                agent_args.common.reauthenticate,
                 agent_memory_config,
             )
             .await

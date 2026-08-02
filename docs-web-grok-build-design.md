@@ -440,9 +440,11 @@ grok [GLOBAL]
 # grok web 等价
 grok web --cwd ~/proj
   ≡ grok agent serve --ui --cwd ~/proj
+# 顶层 cwd（非 global，放在子命令前）：
+grok --cwd ~/proj web
 # --always-approve 必须落在 AgentArgs 位置：
 grok agent --always-approve serve --ui ...
-# 或 grok web 转发全局/前置 flags 到 AgentArgs（实现时用 clap flatten）
+# 或 grok web 转发 agent-level flags（AgentCommonArgs flatten）
 ```
 
 启动文案（**脱敏**）：
@@ -928,10 +930,11 @@ pub use server::{ServerConfig, WebUiConfig, run_agent_server};
 - **依赖**：PR1, PR1b  
 - **合并标准**：help 正确；非 loopback 无 flag 启动失败。  
 - **实现要点**：
-  - `ServeArgs`: `--ui` / `--no-ui` / `GROK_WEB_UI`；`ui_enabled()`（`--no-ui` 优先）
+  - `ServeArgs`: `--ui` / `--no-ui` / `GROK_WEB_UI`；`ui_enabled()`（`--no-ui` 优先）；**serve-local** `--cwd`（`chdir`，非顶层 global）
+  - `AgentCommonArgs` 共享 agent-level flags，flatten 进 `AgentArgs` 与 `WebArgs`（防漂移）
   - `Command::Web(WebArgs)`：`into_agent_args()` → `AgentCmd::Serve` 且默认 `ui=true`
   - clap 位置：`AgentArgs` flags 在 mode 前；serve flags 在 mode 后（`AgentArgs` / `WebArgs` `after_help`）
-  - 顶层 `--cwd` 设为 `global`，支持 `grok web --cwd ~/proj`
+  - cwd：`grok web --cwd DIR` / `agent serve --cwd DIR`（ServeArgs）；或 `grok --cwd DIR web`（顶层、非 global，避免与 `workspace start --cwd` dual-bind）
   - UI 路由：`enable_ui` 时 `GET /` + `/index.html` 返回 placeholder（SPA 见 PR4）；不遮蔽 `/api`/`/ws`
   - 裸 `serve` 默认无 UI
 

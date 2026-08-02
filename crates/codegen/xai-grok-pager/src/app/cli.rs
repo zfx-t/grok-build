@@ -255,35 +255,16 @@ pub struct WorkspaceStartArgs {
     #[arg(long)]
     pub json: bool,
 }
-/// Arguments for the `agent` subcommand.
+/// Agent-level flags shared by `grok agent …` (before mode) and `grok web`.
 ///
-/// # Flag placement
-///
-/// Agent-level flags (`--always-approve`, `--model`, …) sit **before** the
-/// mode subcommand; serve/headless/leader flags sit **after**:
-///
-/// ```text
-/// grok agent --always-approve serve --ui --bind 127.0.0.1:2419
-/// grok agent --model grok-4 serve --secret "$TOKEN"
-/// ```
-///
-/// Convenience entry with UI enabled by default: `grok web` (see [`WebArgs`]).
-#[derive(Debug, clap::Args, Clone)]
-#[command(after_help = "\
-Flag placement:
-  Agent-level flags (--always-approve, --model, --agent-profile, …) go before the mode:
-    grok agent --always-approve serve --ui
-  Mode-specific flags go after the mode:
-    grok agent serve --ui --bind 127.0.0.1:2419 --show-secret
-  Browser UI convenience entry (UI on by default):
-    grok web
-    grok web --bind 127.0.0.1:2419
-")]
-pub struct AgentArgs {
+/// Flattened into [`AgentArgs`] and [`WebArgs`] so new flags only need one
+/// definition (avoids drift between the long form and the web convenience entry).
+#[derive(Debug, clap::Args, Clone, Default)]
+pub struct AgentCommonArgs {
     /// Run authentication before starting the agent
     #[arg(
         long = "reauth",
-        visible_alias = "--reauthenticate",
+        visible_alias = "reauthenticate",
         default_value = "false"
     )]
     pub reauthenticate: bool,
@@ -318,19 +299,15 @@ pub struct AgentArgs {
     /// Start a new agent even when config enables leader mode.
     #[arg(long, conflicts_with = "leader")]
     pub no_leader: bool,
-    #[command(flatten)]
-    pub headless: HeadlessArgs,
     /// Override the CLI chat proxy base URL.
     #[arg(long = "cli-chat-proxy-base-url")]
     pub cli_chat_proxy_base_url: Option<String>,
     /// Override the public xAI API base URL.
     #[arg(long = "xai-api-base-url")]
     pub xai_api_base_url: Option<String>,
-    /// Agent runtime mode
-    #[command(subcommand)]
-    pub mode: Option<AgentCmd>,
 }
-impl AgentArgs {
+
+impl AgentCommonArgs {
     /// Canonicalized `--plugin-dir` paths, warning to stderr and skipping
     /// anything that isn't an existing directory (stderr is safe: JSON-RPC
     /// rides stdout).
@@ -352,6 +329,47 @@ impl AgentArgs {
                 }
             })
             .collect()
+    }
+}
+
+/// Arguments for the `agent` subcommand.
+///
+/// # Flag placement
+///
+/// Agent-level flags (`--always-approve`, `--model`, …) sit **before** the
+/// mode subcommand; serve/headless/leader flags sit **after**:
+///
+/// ```text
+/// grok agent --always-approve serve --ui --bind 127.0.0.1:2419
+/// grok agent --model grok-4 serve --secret "$TOKEN"
+/// ```
+///
+/// Convenience entry with UI enabled by default: `grok web` (see [`WebArgs`]).
+#[derive(Debug, clap::Args, Clone)]
+#[command(after_help = "\
+Flag placement:
+  Agent-level flags (--always-approve, --model, --agent-profile, …) go before the mode:
+    grok agent --always-approve serve --ui
+  Mode-specific flags go after the mode:
+    grok agent serve --ui --bind 127.0.0.1:2419 --show-secret
+  Browser UI convenience entry (UI on by default):
+    grok web
+    grok web --cwd ~/proj --bind 127.0.0.1:2419
+  Working directory: use `grok --cwd DIR web` or `grok web --cwd DIR` (serve-local).
+")]
+pub struct AgentArgs {
+    #[command(flatten)]
+    pub common: AgentCommonArgs,
+    #[command(flatten)]
+    pub headless: HeadlessArgs,
+    /// Agent runtime mode
+    #[command(subcommand)]
+    pub mode: Option<AgentCmd>,
+}
+impl AgentArgs {
+    /// Canonicalized `--plugin-dir` paths (delegates to [`AgentCommonArgs`]).
+    pub fn canonical_plugin_dirs(&self) -> Vec<PathBuf> {
+        self.common.canonical_plugin_dirs()
     }
 }
 /// Agent sub-subcommands.
@@ -422,6 +440,14 @@ pub struct ServeArgs {
     /// Disable browser UI hosting (overrides `--ui` / `GROK_WEB_UI` / `grok web` default).
     #[arg(long = "no-ui", action = ArgAction::SetTrue)]
     pub no_ui: bool,
+    /// Working directory for this serve process (`chdir` before start).
+    ///
+    /// Command-local so `grok web --cwd DIR` / `grok agent serve --cwd DIR` work
+    /// without making top-level `--cwd` global (which would dual-bind
+    /// `workspace start --cwd` and process-chdir). Top-level
+    /// `grok --cwd DIR web` also still works.
+    #[arg(long, value_hint = ValueHint::DirPath)]
+    pub cwd: Option<PathBuf>,
     /// Remote agent URL for proxy mode
     #[arg(long)]
     pub remote: Option<String>,
@@ -459,13 +485,14 @@ impl ServeArgs {
 
 /// Arguments for `grok web` — thin wrapper around `agent serve --ui`.
 ///
-/// Agent-level flags mirror those on [`AgentArgs`] (placement before mode in
-/// the long form). Serve flags are the same as [`ServeArgs`]; UI is **on** by
-/// default unless `--no-ui` is passed.
+/// Agent-level flags come from shared [`AgentCommonArgs`] (same as
+/// [`AgentArgs`] before the mode). Serve flags are [`ServeArgs`]; UI is **on**
+/// by default unless `--no-ui` is passed.
 ///
 /// ```text
 /// grok web --cwd ~/proj
-///   ≡  grok --cwd ~/proj agent serve --ui
+///   ≡  grok agent serve --ui --cwd ~/proj
+/// # also: grok --cwd ~/proj web
 ///
 /// grok agent --always-approve serve --ui ...
 ///   ≡  grok web --always-approve ...
@@ -477,55 +504,20 @@ Equivalence:
     ≡  grok agent serve --ui
   grok web --always-approve --bind 127.0.0.1:2419
     ≡  grok agent --always-approve serve --ui --bind 127.0.0.1:2419
+  grok web --cwd ~/proj
+    ≡  grok agent serve --ui --cwd ~/proj
 
 Flag placement (long form):
   Agent-level flags go before the mode; serve flags after:
     grok agent --always-approve serve --ui --show-secret
 ")]
 pub struct WebArgs {
-    /// Run authentication before starting the agent
-    #[arg(
-        long = "reauth",
-        visible_alias = "--reauthenticate",
-        default_value = "false"
-    )]
-    pub reauthenticate: bool,
-    /// Model ID to use
-    #[arg(short = 'm', long = "model", value_name = "MODEL")]
-    pub model: Option<String>,
-    /// Reasoning effort for reasoning models
-    #[clap(
-        long = "reasoning-effort",
-        visible_alias = "effort",
-        value_name = "EFFORT",
-        overrides_with = "reasoning_effort"
-    )]
-    pub reasoning_effort: Option<String>,
-    /// Auto-approve all tool executions
-    #[arg(long = "always-approve", alias = "yolo")]
-    pub yolo: bool,
-    /// Path to an agent profile file.
-    #[arg(long = "agent-profile", value_name = "PATH")]
-    pub agent_profile: Option<PathBuf>,
-    /// Load a plugin from this directory for this process only (repeatable).
-    #[arg(long = "plugin-dir", value_name = "DIR", value_hint = ValueHint::DirPath)]
-    pub plugin_dirs: Vec<PathBuf>,
-    /// Connect to a shared leader process instead of starting a new agent.
-    #[arg(long, conflicts_with = "no_leader")]
-    pub leader: bool,
-    /// Start a new agent even when config enables leader mode.
-    #[arg(long, conflicts_with = "leader")]
-    pub no_leader: bool,
+    #[command(flatten)]
+    pub common: AgentCommonArgs,
     // Note: do not flatten HeadlessArgs here — ServeArgs already flattens them
     // and clap requires unique arg ids at this command level.
-    /// Override the CLI chat proxy base URL.
-    #[arg(long = "cli-chat-proxy-base-url")]
-    pub cli_chat_proxy_base_url: Option<String>,
-    /// Override the public xAI API base URL.
-    #[arg(long = "xai-api-base-url")]
-    pub xai_api_base_url: Option<String>,
     /// Serve options (same as `agent serve`). UI defaults on for this entry.
-    /// Includes `--grok-ws-origin` / `--grok-ws-url` via flattened HeadlessArgs.
+    /// Includes `--cwd`, `--grok-ws-origin` / `--grok-ws-url` via flatten.
     #[command(flatten)]
     pub serve: ServeArgs,
 }
@@ -540,18 +532,9 @@ impl WebArgs {
             self.serve.ui = true;
         }
         AgentArgs {
-            reauthenticate: self.reauthenticate,
-            model: self.model,
-            reasoning_effort: self.reasoning_effort,
-            yolo: self.yolo,
-            agent_profile: self.agent_profile,
-            plugin_dirs: self.plugin_dirs,
-            leader: self.leader,
-            no_leader: self.no_leader,
+            common: self.common,
             // Serve path applies `serve.headless`; agent-level headless unused.
             headless: HeadlessArgs::default(),
-            cli_chat_proxy_base_url: self.cli_chat_proxy_base_url,
-            xai_api_base_url: self.xai_api_base_url,
             mode: Some(AgentCmd::Serve(self.serve)),
         }
     }
@@ -607,11 +590,13 @@ pub struct PagerArgs {
     /// Print version
     #[arg(short = 'v', short_alias = 'V', long = "version", action = ArgAction::SetTrue)]
     pub version: bool,
-    /// Working directory.
+    /// Working directory (`chdir` at process start).
     ///
-    /// Global so it works with subcommands: `grok web --cwd ~/proj` and
-    /// `grok --cwd ~/proj agent serve --ui`.
-    #[arg(long, global = true, value_hint = ValueHint::DirPath)]
+    /// Not global: place before the subcommand (`grok --cwd DIR web`). For
+    /// trailing placement use serve-local `--cwd` on `web` / `agent serve`
+    /// (`ServeArgs.cwd`). Keeping this non-global avoids dual-binding
+    /// `workspace start --cwd` (workspace root only, no process chdir).
+    #[arg(long, value_hint = ValueHint::DirPath)]
     pub cwd: Option<PathBuf>,
     /// Use a custom leader socket path instead of the default `~/.grok/leader.sock`.
     #[arg(
@@ -1372,9 +1357,9 @@ mod tests {
         let Some(Command::Agent(agent)) = args.command else {
             panic!("expected agent subcommand");
         };
-        assert_eq!(agent.plugin_dirs, vec![dir.clone(), file, missing]);
+        assert_eq!(agent.common.plugin_dirs, vec![dir.clone(), file, missing]);
         assert!(matches!(agent.mode, Some(AgentCmd::Stdio)));
-        assert!(agent.no_leader);
+        assert!(agent.common.no_leader);
         assert_eq!(
             agent.canonical_plugin_dirs(),
             vec![dunce::canonicalize(&dir).unwrap()]
@@ -1639,7 +1624,7 @@ mod tests {
         let Command::Agent(agent) = args.command.expect("agent subcommand") else {
             panic!("expected agent subcommand");
         };
-        assert_eq!(agent.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(agent.common.reasoning_effort.as_deref(), Some("max"));
     }
 
     #[test]
@@ -1702,7 +1687,7 @@ mod tests {
         let Command::Agent(agent) = args.command.expect("agent") else {
             panic!("expected agent");
         };
-        assert!(agent.yolo);
+        assert!(agent.common.yolo);
         let Some(AgentCmd::Serve(serve)) = agent.mode else {
             panic!("expected serve mode");
         };
@@ -1719,7 +1704,7 @@ mod tests {
         // Parsed serve.ui may be false; into_agent_args forces UI on.
         assert!(!web.serve.no_ui);
         let agent = web.into_agent_args();
-        assert!(!agent.yolo);
+        assert!(!agent.common.yolo);
         let Some(AgentCmd::Serve(serve)) = agent.mode else {
             panic!("expected serve mode after into_agent_args");
         };
@@ -1743,13 +1728,13 @@ mod tests {
         let Command::Web(web) = args.command.expect("web") else {
             panic!("expected web");
         };
-        assert!(web.yolo);
-        assert_eq!(web.model.as_deref(), Some("grok-test"));
+        assert!(web.common.yolo);
+        assert_eq!(web.common.model.as_deref(), Some("grok-test"));
         assert_eq!(web.serve.bind.port(), 2421);
         assert!(web.serve.show_secret);
         let agent = web.into_agent_args();
-        assert!(agent.yolo);
-        assert_eq!(agent.model.as_deref(), Some("grok-test"));
+        assert!(agent.common.yolo);
+        assert_eq!(agent.common.model.as_deref(), Some("grok-test"));
         let Some(AgentCmd::Serve(serve)) = agent.mode else {
             panic!("expected serve");
         };
@@ -1772,10 +1757,73 @@ mod tests {
     }
 
     #[test]
-    fn cwd_is_global_for_web_subcommand() {
-        let args = PagerArgs::try_parse_from(["grok", "web", "--cwd", "/tmp"])
-            .expect("grok web --cwd parses (global)");
-        assert_eq!(args.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+    fn web_and_serve_accept_local_cwd() {
+        // Serve-local --cwd (not top-level global) for trailing placement.
+        let web = PagerArgs::try_parse_from(["grok", "web", "--cwd", "/tmp/web-cwd"])
+            .expect("grok web --cwd parses on ServeArgs");
+        assert!(web.cwd.is_none(), "top-level cwd must stay unset");
+        let Command::Web(web_args) = web.command.expect("web") else {
+            panic!("expected web");
+        };
+        assert_eq!(
+            web_args.serve.cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/web-cwd"))
+        );
+
+        let serve = PagerArgs::try_parse_from([
+            "grok",
+            "agent",
+            "serve",
+            "--cwd",
+            "/tmp/serve-cwd",
+            "--ui",
+        ])
+        .expect("agent serve --cwd parses");
+        assert!(serve.cwd.is_none());
+        let Command::Agent(agent) = serve.command.expect("agent") else {
+            panic!("expected agent");
+        };
+        let Some(AgentCmd::Serve(s)) = agent.mode else {
+            panic!("expected serve");
+        };
+        assert_eq!(s.cwd.as_deref(), Some(std::path::Path::new("/tmp/serve-cwd")));
+    }
+
+    #[test]
+    fn workspace_start_cwd_does_not_fill_pager_cwd() {
+        // Regression for PR3 review: top-level --cwd must not be global, else
+        // `workspace start --cwd DIR` dual-binds and process-chdirs via apply_cwd.
+        let args = PagerArgs::try_parse_from([
+            "grok",
+            "workspace",
+            "start",
+            "--cwd",
+            "/tmp/ws-probe",
+        ])
+        .expect("workspace start --cwd");
+        assert!(
+            args.cwd.is_none(),
+            "PagerArgs.cwd must not dual-fill from workspace start --cwd"
+        );
+        let Some(Command::Workspace(ws)) = args.command else {
+            panic!("expected workspace");
+        };
+        match ws.command {
+            WorkspaceMgmtCommand::Start(start) => {
+                assert_eq!(
+                    start.cwd.as_deref(),
+                    Some(std::path::Path::new("/tmp/ws-probe"))
+                );
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn top_level_cwd_before_web_still_parses() {
+        let args = PagerArgs::try_parse_from(["grok", "--cwd", "/tmp/top", "web"])
+            .expect("grok --cwd DIR web");
+        assert_eq!(args.cwd.as_deref(), Some(std::path::Path::new("/tmp/top")));
         assert!(matches!(args.command, Some(Command::Web(_))));
     }
 

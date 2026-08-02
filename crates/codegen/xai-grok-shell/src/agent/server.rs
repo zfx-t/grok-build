@@ -1312,34 +1312,67 @@ mod tests {
             .unwrap();
         });
         let client = reqwest::Client::new();
+        // Wait for readiness while server stays up.
         let mut delay = Duration::from_millis(5);
-        let mut body = String::new();
+        let mut ready = false;
         for _ in 0..40 {
-            match client.get(format!("http://{addr}/")).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    body = resp.text().await.unwrap_or_default();
-                    break;
-                }
-                _ => {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_millis(100));
-                }
+            if client
+                .get(format!("http://{addr}/api/health"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
             }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
         }
-        handle.abort();
+        assert!(ready, "server did not become ready on /api/health");
+
+        // Root placeholder
+        let root = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("GET /");
+        assert!(root.status().is_success());
+        let root_body = root.text().await.unwrap_or_default();
         assert!(
-            body.contains("Grok Build Web"),
-            "expected placeholder HTML, got: {body:?}"
+            root_body.contains("Grok Build Web"),
+            "expected placeholder HTML at /, got: {root_body:?}"
         );
-        // /api/health must still work with UI on.
+
+        // /index.html is the same placeholder route
+        let index = client
+            .get(format!("http://{addr}/index.html"))
+            .send()
+            .await
+            .expect("GET /index.html");
+        assert!(index.status().is_success());
+        let index_body = index.text().await.unwrap_or_default();
+        assert!(
+            index_body.contains("Grok Build Web"),
+            "expected placeholder HTML at /index.html, got: {index_body:?}"
+        );
+
+        // Health still succeeds with UI on (no route shadow).
         let health = client
             .get(format!("http://{addr}/api/health"))
             .send()
-            .await;
-        // Server may already be aborted; only assert when reachable.
-        if let Ok(resp) = health {
-            assert!(resp.status().is_success());
-        }
+            .await
+            .expect("GET /api/health");
+        assert!(health.status().is_success());
+
+        // Unauthenticated /ws must still fail with UI enabled (not HTML/200).
+        let bare_ws = connect_async(&format!("ws://{addr}/ws")).await;
+        assert!(
+            bare_ws.is_err(),
+            "UI routes must not shadow /ws auth; got {bare_ws:?}"
+        );
+
+        handle.abort();
     }
 
     #[tokio::test]
