@@ -66,10 +66,19 @@ pub struct ServerConfig {
 }
 
 /// Shared state for the WebSocket / HTTP server.
+///
+/// Private on purpose: handlers that need the serve secret, agent config, or
+/// agent channel must live in this module (registered before `with_state`). See
+/// [`build_agent_router`] for the extension model.
 struct ServerState {
     agent_config: AgentConfig,
     secret: String,
-    /// Bind address reported by `/api/health` (and used for logging).
+    /// Listen address reported by `/api/health` and startup logs.
+    ///
+    /// This is the address the process is actually listening on after bind
+    /// (`TcpListener::local_addr`), not merely the pre-bind request. Callers that
+    /// pass port `0` get the OS-assigned port stamped here via
+    /// [`run_agent_server`].
     bind_addr: SocketAddr,
     /// Channel to send new WebSocket connections to the persistent agent thread.
     /// Lazily initialised on first connection; protected by a tokio Mutex so the
@@ -81,9 +90,15 @@ struct ServerState {
 ///
 /// Kept intentionally small in PR1; later PRs may extend with host-auth / SPA
 /// build id fields without changing the existing keys.
+///
+/// Field `authenticated` is always `false` in PR1 (host AuthManager not wired
+/// into serve). Clients must treat it as a reserved best-effort flag, not as
+/// proof that host credentials are absent forever — a later PR will flip it
+/// based on AuthManager and may rename toward design-doc `hostAuthenticated`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HealthResponse {
     pub status: String,
+    /// Actual listen address (post-bind). See [`ServerState::bind_addr`].
     pub bind: String,
     pub version: String,
     /// Best-effort host model-credential presence. PR1 stubs this as `false`
@@ -125,8 +140,11 @@ fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &s
 
 /// Liveness / boot helper for web and ops clients.
 ///
-/// Unauthenticated by design: reports only that the process is up and the bind
+/// Unauthenticated by design: reports only that the process is up and the listen
 /// address/version. Does not reveal the serve secret.
+///
+/// `authenticated` is hard-coded `false` until a later PR wires host AuthManager
+/// (pessimistic: UIs will prompt for host login rather than assume credentials).
 async fn health_handler(State(state): State<Arc<ServerState>>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_string(),
@@ -475,8 +493,25 @@ fn setup_acp_connection(
 /// - `GET /ws` — authenticated ACP WebSocket (Bearer or `?server-key=`)
 /// - `GET /api/health` — unauthenticated liveness JSON
 ///
-/// Later PRs can nest additional `/api/*` routes and a static SPA fallback onto
-/// this router without rewriting `run_agent_server`.
+/// # Extension model (important for later PRs)
+///
+/// [`ServerState`] is **private** and applied via `.with_state` inside this
+/// function. That means:
+///
+/// 1. **Stateful `/api/*` handlers** that need the serve secret, agent config,
+///    or agent channel must be registered **in this module** (or as private
+///    sibling handlers) *before* `with_state` — extend the route list here.
+/// 2. **Stateless routes** (SPA static fallback, hashed assets, etc.) may be
+///    layered onto the returned [`Router`] externally via `.fallback(...)` /
+///    `.route(...)` without sharing `ServerState`.
+/// 3. Do **not** fork a second state type that re-clones the secret; if external
+///    modules truly need shared state, introduce a pre-state builder /
+///    `nest`/`merge` helper in a dedicated PR rather than inventing parallel
+///    auth stores.
+///
+/// `config.bind_addr` should be the **post-bind** listen address when used from
+/// [`run_agent_server`] (which stamps `listener.local_addr()`). Health and logs
+/// report this value.
 pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> Router {
     let state = Arc::new(ServerState {
         agent_config,
@@ -498,6 +533,10 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
 /// (persisted across reconnections) so that in-flight session work survives
 /// client disconnects.
 ///
+/// Binds first, then builds the router with the OS-assigned
+/// [`TcpListener::local_addr`] so `/api/health` `bind` matches the real listen
+/// address (including when the configured port is `0`).
+///
 /// # Arguments
 /// * `config` - Server configuration (bind address and secret)
 /// * `agent_config` - Agent configuration to use for each connection
@@ -514,16 +553,22 @@ pub async fn run_agent_server(
     config: ServerConfig,
     agent_config: AgentConfig,
 ) -> anyhow::Result<()> {
-    let bind_addr = config.bind_addr;
+    // Bind before building the router so health/logs report the real listen addr
+    // (port 0 → OS-assigned port).
+    let listener = TcpListener::bind(config.bind_addr).await?;
+    let listen_addr = listener.local_addr()?;
+    let config = ServerConfig {
+        bind_addr: listen_addr,
+        secret: config.secret,
+    };
     let app = build_agent_router(&config, agent_config);
 
-    let listener = TcpListener::bind(bind_addr).await?;
-    info!("Agent server listening on ws://{}/ws", bind_addr);
-    info!("Health endpoint: http://{}/api/health", bind_addr);
+    info!("Agent server listening on ws://{}/ws", listen_addr);
+    info!("Health endpoint: http://{}/api/health", listen_addr);
     info!(
         "Clients should connect with: --remote ws://{}:{}/ws --secret <token>",
-        bind_addr.ip(),
-        bind_addr.port()
+        listen_addr.ip(),
+        listen_addr.port()
     );
 
     axum::serve(
@@ -551,8 +596,20 @@ mod tests {
         }
     }
 
-    /// Spin up `build_agent_router` on an ephemeral port; return the bound addr.
-    async fn spawn_test_server(secret: &str) -> SocketAddr {
+    /// Live test server; aborts the accept task on drop.
+    struct TestServer {
+        addr: SocketAddr,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// Spin up `build_agent_router` on an ephemeral port; wait until ready.
+    async fn spawn_test_server(secret: &str) -> TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = test_config(addr, secret);
@@ -560,7 +617,7 @@ mod tests {
         // unauthorized / health paths never do.
         let app = build_agent_router(&config, AgentConfig::default());
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -569,9 +626,29 @@ mod tests {
             .unwrap();
         });
 
-        // Brief settle so the accept loop is ready.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        addr
+        // Retry/backoff readiness: fixed sleep races under loaded CI.
+        let client = reqwest::Client::new();
+        let health_url = format!("http://{addr}/api/health");
+        let mut delay = Duration::from_millis(5);
+        let mut ready = false;
+        for _ in 0..40 {
+            match client.get(&health_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    ready = true;
+                    break;
+                }
+                _ => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay.saturating_mul(2)).min(Duration::from_millis(100));
+                }
+            }
+        }
+        assert!(
+            ready,
+            "test server at {addr} did not become ready on /api/health"
+        );
+
+        TestServer { addr, handle }
     }
 
     #[test]
@@ -628,20 +705,38 @@ mod tests {
     #[tokio::test]
     async fn health_endpoint_returns_ok_json() {
         let secret = "health-test-secret";
-        let addr = spawn_test_server(secret).await;
+        let server = spawn_test_server(secret).await;
+        let addr = server.addr;
 
         let url = format!("http://{addr}/api/health");
-        let body: HealthResponse = reqwest::Client::new()
+        let raw = reqwest::Client::new()
             .get(&url)
             .send()
             .await
             .expect("health request")
             .error_for_status()
             .expect("health status")
-            .json()
+            .text()
             .await
-            .expect("health json");
+            .expect("health body");
 
+        // Raw body must not leak the serve secret (typed deserialize would drop extras).
+        assert!(
+            !raw.contains(secret),
+            "health body must not contain serve secret; body={raw}"
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("health json value");
+        let obj = value.as_object().expect("health must be a JSON object");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["authenticated", "bind", "status", "version"],
+            "health keys must be exactly the PR1 schema; body={raw}"
+        );
+
+        let body: HealthResponse = serde_json::from_str(&raw).expect("health typed");
         assert_eq!(body.status, "ok");
         assert_eq!(body.bind, addr.to_string());
         assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
@@ -655,7 +750,8 @@ mod tests {
         // Successful upgrade is covered by `validate_auth_*` unit tests without
         // spawning MvpAgent (zero-regression gate for remote TUI wire format).
         let secret = "ws-auth-regression-secret";
-        let addr = spawn_test_server(secret).await;
+        let server = spawn_test_server(secret).await;
+        let addr = server.addr;
 
         // Missing auth → connection failure / non-101.
         let bare = format!("ws://{addr}/ws");
