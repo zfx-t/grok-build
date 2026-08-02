@@ -1,10 +1,14 @@
 .app {
   display: flex;
   flex-direction: column;
+  /* visualViewport JS may override height on mobile browsers */
   height: 100%;
+  height: 100dvh;
   max-width: 52rem;
   margin: 0 auto;
-  padding: 0 1rem 1rem;
+  padding: 0 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .header {
@@ -75,10 +79,15 @@
 
 .field input {
   width: 100%;
-  padding: 0.55rem 0.65rem;
+  padding: 0.65rem 0.75rem;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
+  min-height: 2.75rem;
+}
+
+.pair-ok {
+  color: var(--accent);
 }
 
 .field input:focus {
@@ -94,11 +103,13 @@
 }
 
 .btn {
-  padding: 0.45rem 0.85rem;
+  padding: 0.55rem 0.95rem;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
+  /* Touch target ≥ 44px on coarse pointers */
+  min-height: 2.75rem;
 }
 
 .btn-primary {
@@ -613,20 +624,29 @@
 .composer {
   display: flex;
   gap: 0.5rem;
+  align-items: flex-end;
   padding: 0.75rem;
+  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--border);
   background: var(--bg);
+  flex-shrink: 0;
+  position: sticky;
+  bottom: 0;
 }
 
 .composer textarea {
   flex: 1;
-  min-height: 2.6rem;
+  min-height: 2.75rem;
   max-height: 8rem;
   resize: vertical;
-  padding: 0.5rem 0.65rem;
+  padding: 0.65rem 0.75rem;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
+}
+
+.composer .btn {
+  flex-shrink: 0;
 }
 
 .composer textarea:focus {
@@ -699,13 +719,40 @@
   flex-direction: column;
   gap: 0.25rem;
   width: 100%;
-  padding: 0.55rem 0.7rem;
+  padding: 0.7rem 0.75rem;
   border: none;
   background: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
   font: inherit;
+  min-height: 2.75rem;
+}
+
+/* Mobile: scrollable stack; keep chat/composer usable */
+@media (max-width: 639px) {
+  .app {
+    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+  }
+
+  .panel {
+    margin-top: 0.75rem;
+    padding: 0.85rem;
+  }
+
+  .session-list {
+    max-height: 11rem;
+  }
+
+  .chat {
+    /* Prefer chat taking remaining viewport under panels */
+    min-height: 12rem;
+  }
+
+  .header h1 {
+    font-size: 1.05rem;
+  }
 }
 
 .session-row:hover {

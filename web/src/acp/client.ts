@@ -2,7 +2,9 @@
  * Minimal ACP-over-WebSocket client for Grok Build Web.
  *
  * Wire: one JSON-RPC message per WebSocket text frame (newline optional).
- * Auth: `?server-key=` (browsers cannot set WebSocket Authorization headers).
+ * Auth (KD21): browsers cannot set WebSocket Authorization headers, so we use
+ * query params — prefer short-lived `?ticket=` (after POST /api/pair); fall back
+ * to `?server-key=` for master secret / automation.
  *
  * Identity on initialize is fixed to grok-build-web — see identity.ts /
  * buildInitializeParams().
@@ -84,8 +86,16 @@ type Pending = {
 export interface ConnectOptions {
   /** Full ws(s) URL including path, without query. Default: same-origin /ws. */
   url?: string;
-  /** Serve secret (GROK_AGENT_SECRET). Sent as ?server-key=. */
-  serverKey: string;
+  /**
+   * Short-lived pair ticket (preferred for SPA). Sent as `?ticket=`.
+   * When set, `serverKey` is not put on the query string.
+   */
+  ticket?: string;
+  /**
+   * Master serve secret (GROK_AGENT_SECRET). Sent as `?server-key=` when no
+   * ticket is provided (automation / KD21 regression path).
+   */
+  serverKey?: string;
 }
 
 function defaultWsUrl(): string {
@@ -154,8 +164,17 @@ export class AcpClient {
     const u = new URL(base, window.location.href);
     if (u.protocol === "http:") u.protocol = "ws:";
     if (u.protocol === "https:") u.protocol = "wss:";
-    // Browser WebSocket cannot set Authorization; server accepts ?server-key=.
-    u.searchParams.set("server-key", opts.serverKey);
+    // Browser WebSocket cannot set Authorization headers.
+    // Prefer ticket (pair flow); else master secret for automation / dogfood.
+    const ticket = opts.ticket?.trim();
+    const serverKey = opts.serverKey?.trim();
+    if (ticket) {
+      u.searchParams.set("ticket", ticket);
+    } else if (serverKey) {
+      u.searchParams.set("server-key", serverKey);
+    } else {
+      throw new Error("ticket or serverKey required to connect");
+    }
 
     const initResult = await new Promise<InitializeResult>((resolve, reject) => {
       let settled = false;

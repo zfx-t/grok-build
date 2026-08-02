@@ -7,6 +7,7 @@ import {
   optionLabel,
   permissionToolTitle,
 } from "./acp/permissionOptions";
+import { logoutTicket, pairWithSecret } from "./acp/pair";
 import {
   fetchRestSessions,
   sessionActivityAtOf,
@@ -143,8 +144,13 @@ function formatActivity(iso: string | null): string {
 
 export default function App() {
   const prefs = useMemo(() => loadPrefs(), []);
-  /** Serve secret stays in React state only — never localStorage. */
+  /**
+   * Master secret for pair only — never localStorage. Cleared after successful pair.
+   * Advanced path: still usable for direct connect without ticket.
+   */
   const [serverKey, setServerKey] = useState("");
+  /** Short-lived pair ticket (memory only) — preferred WS/REST credential. */
+  const [ticket, setTicket] = useState<string | null>(null);
   const [cwd, setCwd] = useState(prefs.cwd);
   const [wsUrl, setWsUrl] = useState(prefs.wsUrl);
   const [state, setState] = useState<ConnectionState>("disconnected");
@@ -156,6 +162,7 @@ export default function App() {
   const [streaming, setStreaming] = useState(false);
   const [promptQueue, setPromptQueue] = useState<InteractivePrompt[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
+  const [pairing, setPairing] = useState(false);
 
   // Session list (ACP preferred; REST boot fallback)
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -167,6 +174,7 @@ export default function App() {
 
   const clientRef = useRef<AcpClient | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const appRef = useRef<HTMLDivElement | null>(null);
   const streamCursorRef = useRef<StreamCursor>(createStreamCursor());
   /** Suppress auto-reconnect after explicit Disconnect. */
   const intentionalDisconnectRef = useRef(false);
@@ -176,6 +184,7 @@ export default function App() {
   const sessionIdRef = useRef<string | null>(null);
   const cwdRef = useRef(cwd);
   const serverKeyRef = useRef(serverKey);
+  const ticketRef = useRef<string | null>(ticket);
   const wsUrlRef = useRef(wsUrl);
   const listAbortRef = useRef<AbortController | null>(null);
 
@@ -192,8 +201,32 @@ export default function App() {
     serverKeyRef.current = serverKey;
   }, [serverKey]);
   useEffect(() => {
+    ticketRef.current = ticket;
+  }, [ticket]);
+  useEffect(() => {
     wsUrlRef.current = wsUrl;
   }, [wsUrl]);
+
+  /** Keep layout height aligned with visualViewport (mobile browser chrome). */
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const sync = () => {
+      const el = appRef.current;
+      if (!el) return;
+      el.style.height = `${vv.height}px`;
+      // Offset when the visual viewport shifts (soft keyboard).
+      el.style.transform =
+        vv.offsetTop > 0 ? `translateY(${vv.offsetTop}px)` : "";
+    };
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+    return () => {
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
+    };
+  }, []);
 
   const pushMsg = useCallback(
     (msg: Omit<TextRoleItem, "id"> & { id?: string }) => {
@@ -295,12 +328,24 @@ export default function App() {
     [clearInteractiveQueue, pushMsg],
   );
 
+  /** Active credential: ticket preferred, else master secret (advanced). */
+  const authCredential = useCallback((): {
+    value: string;
+    isTicket: boolean;
+  } | null => {
+    const t = ticketRef.current?.trim();
+    if (t) return { value: t, isTicket: true };
+    const k = serverKeyRef.current.trim();
+    if (k) return { value: k, isTicket: false };
+    return null;
+  }, []);
+
   /** Refresh session list — ACP when ready, else REST boot. */
   const refreshSessionList = useCallback(
     async (prefer: "acp" | "rest" | "auto" = "auto") => {
-      const key = serverKeyRef.current.trim();
-      if (!key) {
-        setListError("Enter server secret to list sessions");
+      const cred = authCredential();
+      if (!cred) {
+        setListError("Pair with server secret (or enter secret) to list sessions");
         return;
       }
 
@@ -341,7 +386,8 @@ export default function App() {
         }
 
         const result = await fetchRestSessions({
-          serverKey: key,
+          credential: cred.value,
+          isTicket: cred.isTicket,
           cwd: workCwd || undefined,
           signal: ac.signal,
         });
@@ -356,7 +402,7 @@ export default function App() {
         if (!ac.signal.aborted) setListLoading(false);
       }
     },
-    [pushMsg],
+    [authCredential, pushMsg],
   );
 
   const establishSession = useCallback(
@@ -418,8 +464,9 @@ export default function App() {
 
   const connectInternal = useCallback(
     async (mode: "new" | "resume" | "none") => {
+      const t = ticketRef.current?.trim();
       const key = serverKeyRef.current.trim();
-      if (!key) throw new Error("Server secret required");
+      if (!t && !key) throw new Error("Pair first (or enter server secret)");
 
       savePrefs(cwdRef.current, wsUrlRef.current);
 
@@ -435,7 +482,8 @@ export default function App() {
       wireClient(client);
 
       await client.connect({
-        serverKey: key,
+        ticket: t || undefined,
+        serverKey: t ? undefined : key || undefined,
         url: wsUrlRef.current.trim() || undefined,
       });
 
@@ -451,7 +499,7 @@ export default function App() {
 
   const scheduleReconnect = useCallback(() => {
     if (intentionalDisconnectRef.current) return;
-    if (!serverKeyRef.current.trim()) return;
+    if (!ticketRef.current?.trim() && !serverKeyRef.current.trim()) return;
     if (reconnectInFlightRef.current) return;
     if (reconnectTimerRef.current) return;
 
@@ -508,6 +556,53 @@ export default function App() {
   }, [connectInternal, pushMsg, refreshSessionList]);
 
   onUnexpectedCloseRef.current = scheduleReconnect;
+
+  /** Paste master secret once → short-lived ticket (HttpOnly cookie + memory). */
+  const handlePair = async () => {
+    const secret = serverKey.trim();
+    if (!secret) {
+      setError("Enter the serve secret to pair");
+      return;
+    }
+    setError(null);
+    setPairing(true);
+    try {
+      const result = await pairWithSecret({ secret });
+      setTicket(result.ticket);
+      ticketRef.current = result.ticket;
+      // Drop master secret from the input after successful pair.
+      setServerKey("");
+      serverKeyRef.current = "";
+      pushMsg({
+        role: "system",
+        text: `Paired — ticket valid ~${result.expiresIn}s. Connect without pasting the master secret again.`,
+      });
+      void refreshSessionList("rest");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPairing(false);
+    }
+  };
+
+  const handleUnpair = async () => {
+    intentionalDisconnectRef.current = true;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    setReconnecting(false);
+    clientRef.current?.disconnect();
+    clientRef.current = null;
+    setSessionId(null);
+    sessionIdRef.current = null;
+    clearStoredSession();
+    const t = ticketRef.current;
+    setTicket(null);
+    ticketRef.current = null;
+    await logoutTicket({ ticket: t ?? undefined });
+    pushMsg({ role: "system", text: "Unpaired — ticket revoked." });
+  };
 
   /** Connect WS without creating a session (list / resume first). */
   const handleConnectOnly = async () => {
@@ -713,9 +808,11 @@ export default function App() {
   const canChat = Boolean(sessionId) && state === "ready";
   const activePrompt = promptQueue[0] ?? null;
   const queueDepth = promptQueue.length;
+  const paired = Boolean(ticket?.trim());
+  const hasAuth = paired || Boolean(serverKey.trim());
 
   return (
-    <div className="app">
+    <div className="app" ref={appRef}>
       <header className="header">
         <div>
           <h1>Grok Build Web</h1>
@@ -727,26 +824,80 @@ export default function App() {
           className="status-pill"
           data-ok={connected ? "true" : "false"}
           data-reconnect={reconnecting ? "true" : "false"}
+          data-paired={paired ? "true" : "false"}
         >
           {reconnecting ? "reconnecting" : state}
+          {paired ? " · paired" : ""}
           {sessionId ? ` · ${sessionId.slice(0, 8)}…` : ""}
         </span>
       </header>
 
+      <section className="panel pair-panel">
+        <h2>Pair</h2>
+        <div className="form-grid">
+          {paired ? (
+            <>
+              <p className="hint pair-ok">
+                Paired with short-lived ticket (memory + HttpOnly cookie). Master
+                secret is not stored. Re-pair when the ticket expires (~5 min).
+              </p>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busy || pairing}
+                  onClick={() => void handleUnpair()}
+                >
+                  Unpair / logout
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="field">
+                <label htmlFor="secret">
+                  Server secret (paste once — GROK_AGENT_SECRET)
+                </label>
+                <input
+                  id="secret"
+                  type="password"
+                  autoComplete="off"
+                  value={serverKey}
+                  onChange={(e) => setServerKey(e.target.value)}
+                  placeholder="serve secret"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handlePair();
+                    }
+                  }}
+                />
+              </div>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={pairing || busy || !serverKey.trim()}
+                  onClick={() => void handlePair()}
+                >
+                  {pairing ? "Pairing…" : "Pair"}
+                </button>
+              </div>
+              <p className="hint">
+                Exchanges the master secret for a short-lived ticket via{" "}
+                <code>POST /api/pair</code> (Set-Cookie HttpOnly). SPA uses{" "}
+                <code>?ticket=</code> on WebSocket; automation may still use{" "}
+                <code>?server-key=</code> (KD21). Secret never goes to
+                localStorage.
+              </p>
+            </>
+          )}
+        </div>
+      </section>
+
       <section className="panel">
         <h2>Connect</h2>
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="secret">Server secret (GROK_AGENT_SECRET)</label>
-            <input
-              id="secret"
-              type="password"
-              autoComplete="off"
-              value={serverKey}
-              onChange={(e) => setServerKey(e.target.value)}
-              placeholder="serve secret"
-            />
-          </div>
           <div className="field">
             <label htmlFor="cwd">Session cwd (absolute path on host)</label>
             <input
@@ -771,7 +922,7 @@ export default function App() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || !serverKey.trim() || connected || reconnecting}
+              disabled={busy || !hasAuth || connected || reconnecting}
               onClick={() => void handleConnectOnly()}
             >
               Connect
@@ -779,7 +930,7 @@ export default function App() {
             <button
               type="button"
               className="btn"
-              disabled={busy || !serverKey.trim() || reconnecting}
+              disabled={busy || !hasAuth || reconnecting}
               onClick={() => void handleConnectNew()}
               title="Connect (if needed) and session/new"
             >
@@ -795,16 +946,12 @@ export default function App() {
             </button>
           </div>
           <p className="hint">
-            Auth uses <code>?server-key=</code> (browsers cannot set WS
-            Authorization headers). Serve secret is kept in memory only — cwd /
-            WS URL prefs may be saved locally. After connect, the session list
-            prefers ACP <code>x.ai/session_summaries/*</code>; REST{" "}
-            <code>GET /api/sessions</code> is boot fallback. Resume uses{" "}
-            <code>session/load</code> with <code>info.id</code> +{" "}
-            <code>info.cwd</code> (TUI-created sessions interop). Unexpected WS
-            drop re-inits and reloads the active session. Host:{" "}
-            <code>grok web</code> / <code>agent serve --ui</code>. Mapping:{" "}
-            <code>MAPPING.md</code>.
+            Prefer <strong>Pair</strong> then Connect (ticket auth). Advanced:
+            paste secret and Connect without pairing still works via master
+            secret. Session list prefers ACP after connect; REST is boot
+            fallback. Resume uses <code>session/load</code> with{" "}
+            <code>info.id</code> + <code>info.cwd</code>. Host:{" "}
+            <code>grok web</code> / <code>agent serve --ui</code>.
           </p>
         </div>
         {error ? <div className="error-banner">{error}</div> : null}
@@ -817,7 +964,7 @@ export default function App() {
             <button
               type="button"
               className="btn"
-              disabled={listLoading || !serverKey.trim() || busy}
+              disabled={listLoading || !hasAuth || busy}
               onClick={() =>
                 void refreshSessionList(connected ? "acp" : "rest")
               }
@@ -831,7 +978,7 @@ export default function App() {
                 busy ||
                 listLoading ||
                 !selectedListId ||
-                !serverKey.trim() ||
+                !hasAuth ||
                 reconnecting
               }
               onClick={() => void handleResume()}
@@ -841,7 +988,7 @@ export default function App() {
             <button
               type="button"
               className="btn"
-              disabled={busy || !serverKey.trim() || reconnecting}
+              disabled={busy || !hasAuth || reconnecting}
               onClick={() => void handleNewSession()}
             >
               New session

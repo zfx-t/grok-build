@@ -198,8 +198,18 @@ export function summaryKeyFields(s: SessionSummary): {
 // ── REST boot fetch ────────────────────────────────────────────────────────
 
 export interface RestListOptions {
-  /** GROK_AGENT_SECRET — same as WS. */
-  serverKey: string;
+  /**
+   * Pair ticket (preferred) or master secret. Sent as Bearer + matching query
+   * (`?ticket=` or `?server-key=`).
+   */
+  credential: string;
+  /**
+   * When true, query uses `ticket=`; otherwise `server-key=` (master secret).
+   * Default: false (master secret / legacy).
+   */
+  isTicket?: boolean;
+  /** @deprecated Use `credential`. */
+  serverKey?: string;
   /** Optional workspace filter (`list_summaries(Some(cwd))`). */
   cwd?: string;
   /**
@@ -212,22 +222,28 @@ export interface RestListOptions {
 
 /**
  * Boot-time list via REST thin view. Prefer ACP once WS is ready.
- * Auth: `Authorization: Bearer` (fetch can set headers) + `?server-key=` fallback.
+ * Auth: `Authorization: Bearer` (fetch can set headers) + query fallback.
+ * Accepts master secret **or** pair ticket (KD21).
  */
 export async function fetchRestSessions(
   opts: RestListOptions,
 ): Promise<SessionListResult> {
-  const key = opts.serverKey.trim();
-  if (!key) throw new Error("Server secret required for /api/sessions");
+  const key = (opts.credential ?? opts.serverKey ?? "").trim();
+  if (!key) throw new Error("Ticket or server secret required for /api/sessions");
 
   const base = (opts.baseUrl ?? "").replace(/\/$/, "");
   const url = new URL(`${base}/api/sessions`, window.location.href);
-  url.searchParams.set("server-key", key);
+  if (opts.isTicket) {
+    url.searchParams.set("ticket", key);
+  } else {
+    url.searchParams.set("server-key", key);
+  }
   const cwd = opts.cwd?.trim();
   if (cwd) url.searchParams.set("cwd", cwd);
 
   const res = await fetch(url.toString(), {
     method: "GET",
+    credentials: "same-origin",
     headers: {
       Accept: "application/json",
       Authorization: `Bearer ${key}`,

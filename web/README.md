@@ -28,8 +28,15 @@ npm test          # identity / folder-trust initialize shape
 npm run dev
 ```
 
-The serve secret is kept in memory only (not written to `localStorage`).
-Non-secret prefs (cwd, optional WS URL) may be saved in the browser.
+### Auth (PR9 / KD21)
+
+1. **Pair** — paste master secret once → `POST /api/pair` → short-lived ticket
+   (memory) + `Set-Cookie: grok_web_session` (HttpOnly; Secure on HTTPS).
+2. **Connect** — SPA uses `?ticket=` on WebSocket (browsers cannot set WS
+   `Authorization`). Automation / remote TUI may still use `?server-key=` /
+   Bearer **master secret** (additive; pair does not revoke it).
+3. Master secret is **never** written to `localStorage`. Non-secret prefs
+   (cwd, optional WS URL) may be saved.
 
 Vite defaults to `http://127.0.0.1:5173` and proxies `/api` + `/ws` to
 `http://127.0.0.1:2419` (override with `GROK_WEB_DEV_PROXY`).
@@ -44,8 +51,8 @@ export GROK_WEB_DIST="$PWD/web/dist"             # optional if using Vite proxy 
 # or: grok web
 ```
 
-Open the Vite URL, paste the serve secret, set an **absolute** host `cwd`,
-connect, and chat.
+Open the UI, **Pair** with the serve secret, set an **absolute** host `cwd`,
+**Connect**, and chat.
 
 ### Warning: `--always-approve` / yolo
 

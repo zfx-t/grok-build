@@ -24,12 +24,13 @@ use std::thread;
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, Path, Query, State,
+        ConnectInfo, Path as PathParam, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
 };
 use tower_http::services::{ServeDir, ServeFile};
 use futures::{SinkExt, StreamExt};
@@ -40,6 +41,11 @@ use tokio::sync::mpsc;
 use tokio::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
+
+use crate::agent::web::tickets::{
+    DEFAULT_TICKET_TTL, SESSION_COOKIE_NAME, TicketStore, request_is_secure,
+    session_clear_cookie, session_set_cookie,
+};
 
 use agent_client_protocol as acp;
 use xai_acp_lib::{
@@ -203,6 +209,10 @@ struct ServerState {
     /// Lazily initialised on first connection; protected by a tokio Mutex so the
     /// axum handler (which is `Send`) can acquire it.
     agent_conn_tx: tokio::sync::Mutex<Option<mpsc::UnboundedSender<NewConnectionChannels>>>,
+    /// Short-lived pair tickets (PR9). Additive to master secret (KD21).
+    tickets: tokio::sync::Mutex<TicketStore>,
+    /// Ticket lifetime when issuing via `POST /api/pair`.
+    ticket_ttl: std::time::Duration,
 }
 
 /// JSON body for `GET /api/health`.
@@ -232,17 +242,23 @@ struct NewConnectionChannels {
 }
 
 /// Query parameters for WebSocket connection and authenticated REST.
+///
+/// Auth sources (KD21): master secret **or** unexpired pair ticket, via
+/// `Authorization: Bearer`, `?server-key=`, `?ticket=`, or `grok_web_session` cookie.
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct WsQueryParams {
     #[serde(rename = "server-key")]
     pub server_key: Option<String>,
+    /// Short-lived pair ticket (SPA default after `POST /api/pair`).
+    pub ticket: Option<String>,
 }
 
-/// Query for `GET /api/sessions`: serve secret (same as WS) + optional cwd filter.
+/// Query for `GET /api/sessions`: credential (same as WS) + optional cwd filter.
 #[derive(Debug, serde::Deserialize, Default)]
 struct SessionsQueryParams {
     #[serde(rename = "server-key")]
     server_key: Option<String>,
+    ticket: Option<String>,
     /// Absolute workspace path; when set, lists only that cwd (same as
     /// `list_summaries(Some(cwd))` / ACP workspace-scoped list).
     cwd: Option<String>,
@@ -252,30 +268,105 @@ impl SessionsQueryParams {
     fn as_ws_auth(&self) -> WsQueryParams {
         WsQueryParams {
             server_key: self.server_key.clone(),
+            ticket: self.ticket.clone(),
         }
     }
 }
 
-/// Validate the bearer token from request headers or query parameters.
+/// JSON body for `POST /api/pair`.
+#[derive(Debug, serde::Deserialize, Default)]
+struct PairRequest {
+    /// Master serve secret. Also accepted via `Authorization: Bearer` / `?server-key=`.
+    secret: Option<String>,
+}
+
+/// JSON body for `POST /api/logout`.
+#[derive(Debug, serde::Deserialize, Default)]
+struct LogoutRequest {
+    /// Ticket to revoke. Also accepted via Bearer / `?ticket=` / session cookie.
+    ticket: Option<String>,
+}
+
+/// JSON body for a successful pair response.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PairResponse {
+    /// Short-lived ticket (also set as HttpOnly cookie `grok_web_session`).
+    pub ticket: String,
+    /// Seconds until expiry (TTL).
+    pub expires_in: u64,
+}
+
+/// Extract the single preferred credential from the request.
 ///
-/// Uses constant-time compare ([`secrets_equal`]) so auth checks do not leak
-/// secret bytes via short-circuit equality.
-fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &str) -> bool {
-    // Try Authorization header
+/// Priority (first present wins): `Authorization: Bearer` → `?ticket=` →
+/// `?server-key=` → `Cookie: grok_web_session=…`.
+fn provided_credential(headers: &HeaderMap, query: &WsQueryParams) -> Option<String> {
     if let Some(token) = headers
-        .get("authorization")
+        .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     {
-        return secrets_equal(token, expected_secret);
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
     }
-
-    // Fall back to query parameter for browser connections
-    if let Some(ref key) = query.server_key {
-        return secrets_equal(key, expected_secret);
+    if let Some(ref t) = query.ticket
+        && !t.is_empty()
+    {
+        return Some(t.clone());
     }
+    if let Some(ref key) = query.server_key
+        && !key.is_empty()
+    {
+        return Some(key.clone());
+    }
+    cookie_value(headers, SESSION_COOKIE_NAME)
+}
 
-    false
+/// Parse a single cookie value from the `Cookie` header.
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix(name)
+            && let Some(v) = v.strip_prefix('=')
+            && !v.is_empty()
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Validate credential against master secret **or** unexpired ticket (KD21).
+///
+/// Master secret uses constant-time compare ([`secrets_equal`]). Tickets are
+/// high-entropy random ids looked up in the process-local store.
+fn validate_auth(
+    headers: &HeaderMap,
+    query: &WsQueryParams,
+    expected_secret: &str,
+    tickets: &TicketStore,
+) -> bool {
+    let Some(cred) = provided_credential(headers, query) else {
+        return false;
+    };
+    if secrets_equal(&cred, expected_secret) {
+        return true;
+    }
+    tickets.is_valid(&cred)
+}
+
+/// Async auth check for handlers (locks ticket store).
+async fn authorize(
+    state: &ServerState,
+    headers: &HeaderMap,
+    query: &WsQueryParams,
+) -> bool {
+    let tickets = state.tickets.lock().await;
+    validate_auth(headers, query, &state.secret, &tickets)
 }
 
 /// Unauthorized response shared by WS and authenticated `/api/*` routes.
@@ -304,6 +395,9 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Json<HealthRes
 }
 
 /// WebSocket upgrade handler with authentication.
+///
+/// Accepts master secret **or** unexpired pair ticket (KD21). Sources:
+/// Bearer, `?server-key=`, `?ticket=`, or `grok_web_session` cookie.
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,
@@ -311,8 +405,7 @@ async fn ws_handler(
     headers: HeaderMap,
     Query(query): Query<WsQueryParams>,
 ) -> Response {
-    // Validate secret token from header or query param
-    if !validate_auth(&headers, &query, &state.secret) {
+    if !authorize(&state, &headers, &query).await {
         warn!("Unauthorized connection attempt from {}", addr);
         return unauthorized_response();
     }
@@ -321,16 +414,91 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_connection(socket, state, addr))
 }
 
+/// `POST /api/pair` — exchange master secret for a short-lived ticket + Set-Cookie.
+///
+/// Master secret may be supplied as JSON `{ "secret": "…" }`, `Authorization: Bearer`,
+/// or `?server-key=`. Response JSON includes `ticket` + `expires_in`; cookie name is
+/// `grok_web_session` (HttpOnly; Secure when HTTPS / `X-Forwarded-Proto: https`).
+async fn pair_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<WsQueryParams>,
+    body: Result<Json<PairRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    // Credential for pair is the *master secret only* (not an existing ticket).
+    let body_secret = body.ok().and_then(|Json(b)| b.secret);
+    let provided = body_secret
+        .filter(|s| !s.is_empty())
+        .or_else(|| provided_credential(&headers, &query));
+
+    let Some(cred) = provided else {
+        return unauthorized_response();
+    };
+    if !secrets_equal(&cred, &state.secret) {
+        return unauthorized_response();
+    }
+
+    let ttl = state.ticket_ttl;
+    let (ticket, _exp) = {
+        let mut store = state.tickets.lock().await;
+        store.issue(ttl)
+    };
+    let expires_in = ttl.as_secs().max(1);
+    let secure = request_is_secure(&headers);
+    let cookie = session_set_cookie(&ticket, expires_in, secure);
+
+    let mut res = Json(PairResponse {
+        ticket: ticket.clone(),
+        expires_in,
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().append(axum::http::header::SET_COOKIE, val);
+    }
+    res
+}
+
+/// `POST /api/logout` — revoke ticket (body/Bearer/query/cookie) and clear cookie.
+///
+/// Does **not** revoke the master serve secret.
+async fn logout_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<WsQueryParams>,
+    body: Result<Json<LogoutRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body_ticket = body.ok().and_then(|Json(b)| b.ticket);
+    let ticket = body_ticket
+        .filter(|s| !s.is_empty())
+        .or_else(|| provided_credential(&headers, &query));
+
+    if let Some(ref t) = ticket {
+        let mut store = state.tickets.lock().await;
+        // Only revoke if it was a known ticket (never touch master secret).
+        if !secrets_equal(t, &state.secret) {
+            store.revoke(t);
+        }
+    }
+
+    let secure = request_is_secure(&headers);
+    let cookie = session_clear_cookie(secure);
+    let mut res = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().append(axum::http::header::SET_COOKIE, val);
+    }
+    res
+}
+
 /// `GET /api/sessions` — thin REST view of [`crate::session::persistence::list_summaries`].
 ///
-/// Requires the same serve secret as `/ws` (Bearer or `?server-key=`). Optional
+/// Requires master secret **or** unexpired ticket (same as `/ws`). Optional
 /// `?cwd=` scopes the list. Response: `{ "sessions": [ Summary, ... ] }`.
 async fn sessions_list_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Query(query): Query<SessionsQueryParams>,
 ) -> Response {
-    if !validate_auth(&headers, &query.as_ws_auth(), &state.secret) {
+    if !authorize(&state, &headers, &query.as_ws_auth()).await {
         return unauthorized_response();
     }
 
@@ -350,9 +518,9 @@ async fn session_get_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Query(query): Query<WsQueryParams>,
-    Path(id): Path<String>,
+    PathParam(id): PathParam<String>,
 ) -> Response {
-    if !validate_auth(&headers, &query, &state.secret) {
+    if !authorize(&state, &headers, &query).await {
         return unauthorized_response();
     }
 
@@ -893,16 +1061,56 @@ fn attach_ui_static(router: Router, source: UiStaticSource) -> Router {
     }
 }
 
+/// Content-Security-Policy for serve UI + API responses (PR9).
+///
+/// Same-origin SPA: scripts/styles from self; connect covers REST + WS.
+/// `'unsafe-inline'` on style covers the built-in placeholder and Vite HMR edge.
+const CSP_VALUE: &str = "default-src 'self'; \
+script-src 'self'; \
+style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; \
+font-src 'self'; \
+connect-src 'self' ws: wss:; \
+object-src 'none'; \
+base-uri 'self'; \
+form-action 'self'; \
+frame-ancestors 'none'";
+
+/// Attach security headers (CSP, nosniff, frame deny, referrer) to every response.
+async fn security_headers_middleware(
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let set = |headers: &mut HeaderMap, name: &str, value: &str| {
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(n, v);
+        }
+    };
+    set(headers, "content-security-policy", CSP_VALUE);
+    set(headers, "x-content-type-options", "nosniff");
+    set(headers, "x-frame-options", "DENY");
+    set(headers, "referrer-policy", "no-referrer");
+    response
+}
+
 /// Build the composable axum [`Router`] for agent serve.
 ///
-/// Routes (PR1–PR4 + PR2 sessions):
-/// - `GET /ws` — authenticated ACP WebSocket (Bearer or `?server-key=`)
+/// Routes (PR1–PR9):
+/// - `GET /ws` — authenticated ACP WebSocket (master secret **or** ticket; KD21)
 /// - `GET /api/health` — unauthenticated liveness JSON (under nested `/api`)
+/// - `POST /api/pair` — master secret → short-lived ticket + Set-Cookie
+/// - `POST /api/logout` — revoke ticket / clear cookie
 /// - `GET /api/sessions` — authenticated thin list of [`crate::session::persistence::Summary`]
 /// - `GET /api/sessions/{id}` — authenticated single summary (optional)
 /// - unregistered `/api/*` and `/ws/*` → **404 JSON** (never SPA HTML)
 /// - when `enable_ui`: static fallback (`GROK_WEB_DIST` / embed / placeholder)
 ///   with SPA `index.html` for unknown **non-reserved** paths
+/// - **CSP** + related security headers on all responses
 ///
 /// # Extension model (important for later PRs)
 ///
@@ -931,6 +1139,8 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
         secret: config.secret.clone(),
         bind_addr: config.bind_addr,
         agent_conn_tx: tokio::sync::Mutex::new(None),
+        tickets: tokio::sync::Mutex::new(TicketStore::new()),
+        ticket_ttl: DEFAULT_TICKET_TTL,
     });
 
     // API + WS first (with prefix catch-alls), then optional SPA static fallback.
@@ -938,6 +1148,8 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
     // rather than SPA index.html when UI fallback is attached.
     let api = Router::new()
         .route("/health", get(health_handler))
+        .route("/pair", post(pair_handler))
+        .route("/logout", post(logout_handler))
         .route("/sessions", get(sessions_list_handler))
         .route("/sessions/{id}", get(session_get_handler))
         .fallback(any(reserved_prefix_not_found));
@@ -949,11 +1161,13 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
         .nest("/api", api)
         .with_state(state);
 
-    if config.enable_ui {
+    // UI fallback first so CSP middleware wraps static + API + WS responses.
+    let router = if config.enable_ui {
         attach_ui_static(router, resolve_ui_static_source(config))
     } else {
         router
-    }
+    };
+    router.layer(middleware::from_fn(security_headers_middleware))
 }
 
 /// Run the agent WebSocket server.
@@ -1119,6 +1333,10 @@ mod tests {
         TestServer { addr, handle }
     }
 
+    fn empty_tickets() -> TicketStore {
+        TicketStore::new()
+    }
+
     #[test]
     fn validate_auth_accepts_bearer_header() {
         let mut headers = HeaderMap::new();
@@ -1127,7 +1345,12 @@ mod tests {
             HeaderValue::from_static("Bearer test-secret"),
         );
         let query = WsQueryParams::default();
-        assert!(validate_auth(&headers, &query, "test-secret"));
+        assert!(validate_auth(
+            &headers,
+            &query,
+            "test-secret",
+            &empty_tickets()
+        ));
     }
 
     #[test]
@@ -1135,27 +1358,45 @@ mod tests {
         let headers = HeaderMap::new();
         let query = WsQueryParams {
             server_key: Some("test-secret".to_string()),
+            ticket: None,
         };
-        assert!(validate_auth(&headers, &query, "test-secret"));
+        assert!(validate_auth(
+            &headers,
+            &query,
+            "test-secret",
+            &empty_tickets()
+        ));
     }
 
     #[test]
     fn validate_auth_rejects_missing_and_wrong_secret() {
+        let tickets = empty_tickets();
         let headers = HeaderMap::new();
         let query = WsQueryParams::default();
-        assert!(!validate_auth(&headers, &query, "test-secret"));
+        assert!(!validate_auth(&headers, &query, "test-secret", &tickets));
 
         let mut headers = HeaderMap::new();
         headers.insert(
             "authorization",
             HeaderValue::from_static("Bearer wrong-secret"),
         );
-        assert!(!validate_auth(&headers, &query, "test-secret"));
+        assert!(!validate_auth(
+            &headers,
+            &query,
+            "test-secret",
+            &tickets
+        ));
 
         let query = WsQueryParams {
             server_key: Some("wrong".to_string()),
+            ticket: None,
         };
-        assert!(!validate_auth(&HeaderMap::new(), &query, "test-secret"));
+        assert!(!validate_auth(
+            &HeaderMap::new(),
+            &query,
+            "test-secret",
+            &tickets
+        ));
     }
 
     #[test]
@@ -1165,9 +1406,73 @@ mod tests {
         headers.insert("authorization", HeaderValue::from_static("Bearer correct"));
         let query = WsQueryParams {
             server_key: Some("also-present".to_string()),
+            ticket: None,
         };
-        assert!(validate_auth(&headers, &query, "correct"));
-        assert!(!validate_auth(&headers, &query, "also-present"));
+        let tickets = empty_tickets();
+        assert!(validate_auth(&headers, &query, "correct", &tickets));
+        assert!(!validate_auth(
+            &headers,
+            &query,
+            "also-present",
+            &tickets
+        ));
+    }
+
+    #[test]
+    fn validate_auth_accepts_unexpired_ticket() {
+        let mut tickets = TicketStore::new();
+        let (ticket, _) = tickets.issue(std::time::Duration::from_secs(60));
+        let query = WsQueryParams {
+            ticket: Some(ticket.clone()),
+            server_key: None,
+        };
+        assert!(validate_auth(
+            &HeaderMap::new(),
+            &query,
+            "master-secret-xx",
+            &tickets
+        ));
+        // Master secret still works (KD21 additive).
+        let query_master = WsQueryParams {
+            server_key: Some("master-secret-xx".to_string()),
+            ticket: None,
+        };
+        assert!(validate_auth(
+            &HeaderMap::new(),
+            &query_master,
+            "master-secret-xx",
+            &tickets
+        ));
+        // Expired ticket rejected.
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        tickets.insert_for_test("expired-ticket-aaaaaaaa", past);
+        let q_exp = WsQueryParams {
+            ticket: Some("expired-ticket-aaaaaaaa".to_string()),
+            server_key: None,
+        };
+        assert!(!validate_auth(
+            &HeaderMap::new(),
+            &q_exp,
+            "master-secret-xx",
+            &tickets
+        ));
+    }
+
+    #[test]
+    fn validate_auth_accepts_session_cookie_ticket() {
+        let mut tickets = TicketStore::new();
+        let (ticket, _) = tickets.issue(std::time::Duration::from_secs(60));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={ticket}")).unwrap(),
+        );
+        assert!(validate_auth(
+            &headers,
+            &WsQueryParams::default(),
+            "master-secret-xx",
+            &tickets
+        ));
     }
 
     #[tokio::test]
@@ -1250,6 +1555,180 @@ mod tests {
             wrong_bearer.is_err(),
             "wrong Bearer must be rejected, got {wrong_bearer:?}"
         );
+    }
+
+    /// KD21 regression: master secret (`?server-key=`) still upgrades after pair/tickets land.
+    #[tokio::test]
+    async fn ws_accepts_master_secret_server_key_query() {
+        let secret = "master-secret-ws-ok";
+        let server = spawn_test_server(secret).await;
+        let addr = server.addr;
+
+        let url = format!("ws://{addr}/ws?server-key={secret}");
+        let result = connect_async(&url).await;
+        assert!(
+            result.is_ok(),
+            "master secret ?server-key= must still authenticate /ws (KD21); got {result:?}"
+        );
+        // Drop the socket cleanly.
+        drop(result.unwrap());
+    }
+
+    /// Pair issues a ticket + Set-Cookie; ticket authenticates /ws; logout revokes.
+    #[tokio::test]
+    async fn pair_issues_ticket_and_ticket_auths_ws() {
+        let secret = "pair-flow-secret-ok";
+        let server = spawn_test_server(secret).await;
+        let addr = server.addr;
+        let client = reqwest::Client::new();
+
+        // Wrong secret → 401, no Set-Cookie ticket.
+        let bad = client
+            .post(format!("http://{addr}/api/pair"))
+            .json(&serde_json::json!({ "secret": "wrong-secret!!" }))
+            .send()
+            .await
+            .expect("pair bad");
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Good secret → ticket + cookie.
+        let good = client
+            .post(format!("http://{addr}/api/pair"))
+            .json(&serde_json::json!({ "secret": secret }))
+            .send()
+            .await
+            .expect("pair ok");
+        assert!(
+            good.status().is_success(),
+            "pair should succeed, got {}",
+            good.status()
+        );
+        let set_cookie = good
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.contains(SESSION_COOKIE_NAME))
+            .map(|s| s.to_string());
+        assert!(
+            set_cookie
+                .as_deref()
+                .is_some_and(|c| c.contains("HttpOnly") && c.contains("SameSite=Strict")),
+            "pair must Set-Cookie HttpOnly SameSite=Strict; got {set_cookie:?}"
+        );
+        // Local HTTP test: Secure flag only when X-Forwarded-Proto: https.
+        assert!(
+            set_cookie.as_deref().is_some_and(|c| !c.contains("Secure")),
+            "HTTP pair without forwarded proto must not set Secure; got {set_cookie:?}"
+        );
+
+        let body: PairResponse = good.json().await.expect("pair json");
+        assert!(!body.ticket.is_empty());
+        assert!(body.expires_in >= 60);
+
+        // Ticket query authenticates /ws.
+        let ticket_url = format!("ws://{addr}/ws?ticket={}", body.ticket);
+        let ticket_ws = connect_async(&ticket_url).await;
+        assert!(
+            ticket_ws.is_ok(),
+            "unexpired ticket must authenticate /ws; got {ticket_ws:?}"
+        );
+        drop(ticket_ws.unwrap());
+
+        // Master secret still works after pair (additive).
+        let master_url = format!("ws://{addr}/ws?server-key={secret}");
+        let master_ws = connect_async(&master_url).await;
+        assert!(
+            master_ws.is_ok(),
+            "master secret must remain valid after pair; got {master_ws:?}"
+        );
+        drop(master_ws.unwrap());
+
+        // HTTPS-forwarded pair sets Secure on cookie.
+        let https_pair = client
+            .post(format!("http://{addr}/api/pair"))
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({ "secret": secret }))
+            .send()
+            .await
+            .expect("pair https");
+        assert!(https_pair.status().is_success());
+        let https_cookie = https_pair
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.contains(SESSION_COOKIE_NAME))
+            .map(|s| s.to_string());
+        assert!(
+            https_cookie.as_deref().is_some_and(|c| c.contains("Secure")),
+            "X-Forwarded-Proto: https must set Secure; got {https_cookie:?}"
+        );
+
+        // Logout revokes the first ticket.
+        let logout = client
+            .post(format!("http://{addr}/api/logout"))
+            .json(&serde_json::json!({ "ticket": body.ticket }))
+            .send()
+            .await
+            .expect("logout");
+        assert!(logout.status().is_success());
+        let revoked = connect_async(&ticket_url).await;
+        assert!(
+            revoked.is_err(),
+            "revoked ticket must not authenticate /ws; got {revoked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn security_headers_present_on_health_and_ui() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_config(addr, "csp-headers-secret");
+        config.enable_ui = true;
+        let app = build_agent_router(&config, AgentConfig::default());
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+        wait_ready(&client, addr).await;
+
+        for path in ["/", "/api/health"] {
+            let resp = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+            assert!(resp.status().is_success(), "{path} status");
+            let csp = resp
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                csp.contains("default-src 'self'"),
+                "{path} missing CSP; got {csp:?}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-frame-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+        }
+
+        handle.abort();
     }
 
     #[test]

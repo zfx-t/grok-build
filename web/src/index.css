@@ -33,7 +33,19 @@ html,
 body,
 #root {
   height: 100%;
+  height: 100dvh;
   margin: 0;
+  /* Avoid iOS overscroll bounce stealing chat scroll */
+  overscroll-behavior: none;
+}
+
+/* Coarse pointer: larger default tap targets */
+@media (pointer: coarse) {
+  button,
+  input,
+  textarea {
+    min-height: 2.75rem;
+  }
 }
 
 button,
