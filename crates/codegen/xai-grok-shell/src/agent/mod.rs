@@ -13,6 +13,8 @@ pub mod model_providers;
 pub mod models;
 pub mod mvp_agent;
 pub(crate) mod otel_gate;
+/// Selective pending client-RPC queue for agent serve reconnect (KD11 / PR6a).
+pub(crate) mod pending_client_rpc;
 pub(crate) mod proxy;
 pub mod relay;
 pub(crate) mod restore_code;
