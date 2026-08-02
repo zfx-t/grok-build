@@ -10,6 +10,12 @@
 
 import { buildInitializeParams } from "./initialize";
 import {
+  normalizeAcpRecentBody,
+  normalizeAcpSessionSummariesBody,
+  sortSessionsByActivity,
+  type SessionListResult,
+} from "./sessionList";
+import {
   AcpMethods,
   type AuthenticateParams,
   type AuthenticateResult,
@@ -396,8 +402,8 @@ export class AcpClient {
   }
 
   /**
-   * Resume an existing session after reconnect.
-   * Transcript arrives as session/update notifications; result is metadata only.
+   * Resume an existing session after reconnect / picker resume.
+   * Transcript arrives as session/update notifications before the result.
    */
   async loadSession(params: LoadSessionParams): Promise<LoadSessionResult> {
     const result = await this.request<LoadSessionResult>(AcpMethods.sessionLoad, {
@@ -406,6 +412,46 @@ export class AcpClient {
     });
     this.sessionId = params.sessionId;
     return result;
+  }
+
+  /**
+   * List sessions for a workspace via ACP (preferred over REST when connected).
+   * Wire: `_x.ai/session_summaries/session_list` → `{ session_summaries: Summary[] }`.
+   * Rows use `info.id` / `info.cwd` / `session_summary` (same as REST + TUI).
+   */
+  async listSessionsForWorkspace(cwd: string): Promise<SessionListResult> {
+    const body = await this.request<unknown>(AcpMethods.sessionSummariesList, {
+      workspace_directory: cwd,
+    });
+    return {
+      sessions: sortSessionsByActivity(normalizeAcpSessionSummariesBody(body)),
+      source: "acp",
+      via: "x.ai/session_summaries/session_list",
+    };
+  }
+
+  /**
+   * Recent sessions across workspaces (ACP).
+   * Wire: `_x.ai/session_summaries/workspace_list_recent` → `Summary[]`.
+   */
+  async listSessionsRecent(limit = 50): Promise<SessionListResult> {
+    const body = await this.request<unknown>(AcpMethods.sessionSummariesRecent, {
+      limit,
+    });
+    return {
+      sessions: sortSessionsByActivity(normalizeAcpRecentBody(body)),
+      source: "acp",
+      via: "x.ai/session_summaries/workspace_list_recent",
+    };
+  }
+
+  /**
+   * Prefer cwd-scoped list when cwd is non-empty; else recent across workspaces.
+   */
+  async listSessions(opts?: { cwd?: string; limit?: number }): Promise<SessionListResult> {
+    const cwd = opts?.cwd?.trim();
+    if (cwd) return this.listSessionsForWorkspace(cwd);
+    return this.listSessionsRecent(opts?.limit ?? 50);
   }
 
   prompt(text: string, sessionId?: string): Promise<PromptResult> {

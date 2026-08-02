@@ -356,4 +356,10 @@ export const AcpMethods = {
   sessionUpdate: "session/update",
   sessionRequestPermission: "session/request_permission",
   folderTrustRequest: "x.ai/folder_trust/request",
+  /**
+   * Extension methods use a leading `_` on the wire (ACP custom-method routing).
+   * Params / result are the ExtRequest/ExtResponse payloads (transparent JSON).
+   */
+  sessionSummariesList: "_x.ai/session_summaries/session_list",
+  sessionSummariesRecent: "_x.ai/session_summaries/workspace_list_recent",
 } as const;

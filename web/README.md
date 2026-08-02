@@ -76,7 +76,7 @@ CI embed path (feature `web-ui`): build this package first so
 
 ```text
 web/
-  MAPPING.md                   # SessionUpdate → UI normative table (PR7)
+  MAPPING.md                   # SessionUpdate → UI + session list field map
   src/
     acp/
       identity.ts              # grok-build-web constants
@@ -86,11 +86,13 @@ web/
       permissionOptions.test.ts
       sessionUpdate.ts         # pure SessionUpdate apply + 64KB truncate (tested)
       sessionUpdate.test.ts
+      sessionList.ts            # Summary field map, REST+ACP normalize (PR8)
+      sessionList.test.ts      # REST ↔ ACP parity + info.id resume contract
       types.ts                 # locked hand-written ACP types (+ session/load)
-      client.ts                # WebSocket JSON-RPC client
+      client.ts                # WebSocket JSON-RPC client (+ listSessions)
     components/
       Transcript.tsx           # windowed list, tool/thought/unsupported cards
-    App.tsx                    # connect, chat, sheets, reconnect
+    App.tsx                    # connect, session list, resume, chat, sheets
     main.tsx
   dist/                        # vite build output (served by host)
   package.json
@@ -111,6 +113,19 @@ web/
 | Stop | Composer **Stop** → `session/cancel` notification. |
 | Reconnect | Unexpected WS drop → re-`initialize` → `session/load` active session (id in memory + `sessionStorage`). UI ready for PR6a drained reverse-RPCs. |
 
+## Session list + resume (PR8)
+
+| Surface | Behavior |
+|---------|----------|
+| List (preferred) | ACP `_x.ai/session_summaries/session_list` (cwd) or `workspace_list_recent` |
+| List (boot) | REST `GET /api/sessions` (+ optional `?cwd=`) with serve secret |
+| Row fields | Host **`Summary`**: `info.id`, `info.cwd`, `session_summary`, `num_messages`, … |
+| Resume | Select row → `session/load` `{ sessionId: info.id, cwd: info.cwd }` → transcript replay |
+| TUI interop | Same on-disk Summary / `list_summaries` filter as TUI `/resume` |
+| New session | `session/new` (Connect + New, or New while connected) |
+
+Parity tests: `src/acp/sessionList.test.ts` (REST envelope vs ACP envelope key fields).
+
 ## Transcript + tool cards (PR7)
 
 | Surface | Behavior |
@@ -124,15 +139,15 @@ web/
 | Unknown variants | Generic collapsible “unsupported update” + raw JSON — **no crash**. |
 | Long transcripts | Simple tail window (`TRANSCRIPT_WINDOW_SIZE = 120`) with “Show earlier”. |
 
-Identity, permission options, and SessionUpdate mapping are covered by
-`npm test` (`initialize.test.ts`, `permissionOptions.test.ts`,
-`sessionUpdate.test.ts`).
+Identity, permission options, SessionUpdate mapping, and session-list parity
+are covered by `npm test` (`initialize`, `permissionOptions`, `sessionUpdate`,
+`sessionList`).
 
 ## MVP scope
 
-Scaffold + ACP client + identity + connect + session/new + session/load on
-reconnect + prompt + SessionUpdate transcript mapping + tool cards + dynamic
-permission / folder-trust sheets.
+Scaffold + ACP client + identity + connect + session/new + session/load
+(reconnect + resume picker) + ACP/REST session list + prompt + SessionUpdate
+transcript mapping + tool cards + dynamic permission / folder-trust sheets.
 
-Out of scope (later PRs): pair tickets, session list REST UI, CSP / mobile pair
-auth, full markdown parity, true virtual DOM list.
+Out of scope (later PRs): pair tickets, CSP / mobile pair auth, full markdown
+parity, true virtual DOM list.

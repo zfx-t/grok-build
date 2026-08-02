@@ -78,6 +78,33 @@ Truncation is **display-only** — the host still holds full tool results.
 ```
 
 - Parsing uses defensive field access (`typeof` / optional chaining).
+
+## Session list + resume (PR8)
+
+List rows are host **`Summary`** JSON (same on-disk shape as TUI `/resume`).
+
+| UI need | Wire field | Notes |
+|---------|------------|--------|
+| Session id for `session/load` | **`info.id`** | Never invent top-level `sessionId` |
+| Workspace for load/new | **`info.cwd`** | TUI-created sessions interop |
+| Title | **`session_summary`** | Host backfills `generated_title` into this for ACP+REST |
+| Message count | **`num_messages`** | Not `messageCount` |
+| Model | **`current_model_id`** | Plain string on the wire |
+| Activity sort | **`last_active_at`** ?? `updated_at` | Newest first in SPA |
+
+### Sources
+
+| Prefer when | Method / path | Envelope |
+|-------------|----------------|----------|
+| WS ready | ACP `_x.ai/session_summaries/session_list` | `{ session_summaries: Summary[] }` |
+| WS ready, no cwd | ACP `_x.ai/session_summaries/workspace_list_recent` | `Summary[]` |
+| Boot / offline | REST `GET /api/sessions` | `{ sessions: Summary[] }` |
+
+Envelope key differs; **row fields do not**. Pure helpers + parity tests: `src/acp/sessionList.ts`.
+
+### Resume
+
+Pick row → `session/load` with `{ sessionId: info.id, cwd: info.cwd, mcpServers: [] }` → host replays transcript as `session/update` (mapping above).
 - Missing `sessionUpdate` → `"<missing>"`.
 - Circular / non-JSON values stringified with a try/catch fallback.
 - Render path never throws: raw JSON sits in a `<details>` block.

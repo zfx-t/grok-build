@@ -8,6 +8,17 @@ import {
   permissionToolTitle,
 } from "./acp/permissionOptions";
 import {
+  fetchRestSessions,
+  sessionActivityAtOf,
+  sessionCwdOf,
+  sessionIdOf,
+  sessionMessageCountOf,
+  sessionTitleOf,
+  sortSessionsByActivity,
+  type SessionListSource,
+  type SessionSummary,
+} from "./acp/sessionList";
+import {
   applySessionUpdate,
   breakTextStreams,
   createStreamCursor,
@@ -114,6 +125,22 @@ function clearStoredSession(): void {
   }
 }
 
+function formatActivity(iso: string | null): string {
+  if (!iso) return "—";
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
+    return d.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
+
 export default function App() {
   const prefs = useMemo(() => loadPrefs(), []);
   /** Serve secret stays in React state only — never localStorage. */
@@ -130,6 +157,14 @@ export default function App() {
   const [promptQueue, setPromptQueue] = useState<InteractivePrompt[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
 
+  // Session list (ACP preferred; REST boot fallback)
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [listSource, setListSource] = useState<SessionListSource | null>(null);
+  const [listVia, setListVia] = useState<string | null>(null);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [selectedListId, setSelectedListId] = useState<string | null>(null);
+
   const clientRef = useRef<AcpClient | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const streamCursorRef = useRef<StreamCursor>(createStreamCursor());
@@ -142,6 +177,7 @@ export default function App() {
   const cwdRef = useRef(cwd);
   const serverKeyRef = useRef(serverKey);
   const wsUrlRef = useRef(wsUrl);
+  const listAbortRef = useRef<AbortController | null>(null);
 
   // Latest reconnect scheduler (avoid stale closures in WS close handlers).
   const onUnexpectedCloseRef = useRef<() => void>(() => {});
@@ -172,6 +208,12 @@ export default function App() {
     setPromptQueue([]);
   }, []);
 
+  const resetTranscript = useCallback(() => {
+    streamCursorRef.current = createStreamCursor();
+    setMessages([]);
+    clearInteractiveQueue();
+  }, [clearInteractiveQueue]);
+
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, promptQueue]);
@@ -180,6 +222,7 @@ export default function App() {
     return () => {
       intentionalDisconnectRef.current = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      listAbortRef.current?.abort();
       clientRef.current?.disconnect();
     };
   }, []);
@@ -252,12 +295,90 @@ export default function App() {
     [clearInteractiveQueue, pushMsg],
   );
 
+  /** Refresh session list — ACP when ready, else REST boot. */
+  const refreshSessionList = useCallback(
+    async (prefer: "acp" | "rest" | "auto" = "auto") => {
+      const key = serverKeyRef.current.trim();
+      if (!key) {
+        setListError("Enter server secret to list sessions");
+        return;
+      }
+
+      listAbortRef.current?.abort();
+      const ac = new AbortController();
+      listAbortRef.current = ac;
+      setListLoading(true);
+      setListError(null);
+
+      const workCwd = cwdRef.current.trim();
+      const client = clientRef.current;
+      const acpReady =
+        client !== null &&
+        (client.getState() === "ready" ||
+          client.getState() === "initialized" ||
+          client.getState() === "open");
+
+      try {
+        if (prefer !== "rest" && acpReady && client) {
+          try {
+            const result = await client.listSessions({
+              cwd: workCwd || undefined,
+              limit: 50,
+            });
+            if (ac.signal.aborted) return;
+            setSessions(result.sessions);
+            setListSource(result.source);
+            setListVia(result.via);
+            return;
+          } catch (e) {
+            // Fall through to REST if ACP list fails while connected.
+            if (prefer === "acp") throw e;
+            pushMsg({
+              role: "system",
+              text: `ACP session list failed (${e instanceof Error ? e.message : String(e)}); trying REST…`,
+            });
+          }
+        }
+
+        const result = await fetchRestSessions({
+          serverKey: key,
+          cwd: workCwd || undefined,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted) return;
+        setSessions(sortSessionsByActivity(result.sessions));
+        setListSource(result.source);
+        setListVia(result.via);
+      } catch (e) {
+        if (ac.signal.aborted) return;
+        setListError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!ac.signal.aborted) setListLoading(false);
+      }
+    },
+    [pushMsg],
+  );
+
   const establishSession = useCallback(
-    async (client: AcpClient, mode: "new" | "resume") => {
+    async (
+      client: AcpClient,
+      mode: "new" | "resume" | "none",
+      opts?: { clearTranscript?: boolean },
+    ) => {
       const workCwd = cwdRef.current.trim() || "/tmp";
       const knownId = sessionIdRef.current;
 
+      if (mode === "none") {
+        setSessionId(null);
+        client.sessionId = null;
+        return;
+      }
+
       if (mode === "resume" && knownId) {
+        // session/load replays transcript as session/update — start clean.
+        if (opts?.clearTranscript !== false) {
+          resetTranscript();
+        }
         try {
           await client.loadSession({
             sessionId: knownId,
@@ -269,7 +390,7 @@ export default function App() {
           saveStoredSession(knownId, workCwd);
           pushMsg({
             role: "system",
-            text: `Resumed session ${knownId} (cwd=${workCwd}). Ready for drained permission/trust RPCs.`,
+            text: `Resumed session ${knownId} (cwd=${workCwd}) via session/load. Transcript replayed.`,
           });
           return;
         } catch (e) {
@@ -277,7 +398,10 @@ export default function App() {
             role: "system",
             text: `session/load failed (${e instanceof Error ? e.message : String(e)}); creating new session…`,
           });
+          // Keep the failure line; do not wipe again before session/new.
         }
+      } else if (opts?.clearTranscript !== false) {
+        resetTranscript();
       }
 
       const sess = await client.newSession({ cwd: workCwd, mcpServers: [] });
@@ -289,11 +413,11 @@ export default function App() {
         text: `Session ${sess.sessionId} ready (cwd=${workCwd}).`,
       });
     },
-    [pushMsg],
+    [pushMsg, resetTranscript],
   );
 
   const connectInternal = useCallback(
-    async (mode: "new" | "resume") => {
+    async (mode: "new" | "resume" | "none") => {
       const key = serverKeyRef.current.trim();
       if (!key) throw new Error("Server secret required");
 
@@ -317,7 +441,10 @@ export default function App() {
 
       // Host may drain queued RequestPermission / folder_trust right after
       // initialize (PR6a). Handlers are already wired above.
-      await establishSession(client, mode);
+      await establishSession(client, mode, {
+        // Reconnect resume: clear so load replay is not doubled.
+        clearTranscript: mode === "resume" || mode === "new",
+      });
     },
     [establishSession, wireClient],
   );
@@ -359,11 +486,14 @@ export default function App() {
               }
             }
           }
-          await connectInternal("resume");
+          await connectInternal(
+            sessionIdRef.current ? "resume" : "none",
+          );
           reconnectAttemptRef.current = 0;
           setReconnecting(false);
           setError(null);
           pushMsg({ role: "system", text: "Reconnected." });
+          void refreshSessionList("acp");
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
           setReconnecting(false);
@@ -375,11 +505,12 @@ export default function App() {
         }
       })();
     }, delay);
-  }, [connectInternal, pushMsg]);
+  }, [connectInternal, pushMsg, refreshSessionList]);
 
   onUnexpectedCloseRef.current = scheduleReconnect;
 
-  const handleConnect = async () => {
+  /** Connect WS without creating a session (list / resume first). */
+  const handleConnectOnly = async () => {
     setError(null);
     setBusy(true);
     intentionalDisconnectRef.current = false;
@@ -389,19 +520,103 @@ export default function App() {
       reconnectTimerRef.current = null;
     }
     try {
-      // Fresh connect always creates a new session.
       sessionIdRef.current = null;
-      streamCursorRef.current = createStreamCursor();
+      await connectInternal("none");
+      pushMsg({
+        role: "system",
+        text: `Connected as ${CLIENT_IDENTIFIER}. Pick a session to resume or start a new one.`,
+      });
+      setReconnecting(false);
+      void refreshSessionList("acp");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setSessionId(null);
+      sessionIdRef.current = null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConnectNew = async () => {
+    setError(null);
+    setBusy(true);
+    intentionalDisconnectRef.current = false;
+    reconnectAttemptRef.current = 0;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    try {
+      sessionIdRef.current = null;
       await connectInternal("new");
       pushMsg({
         role: "system",
         text: `Connected as ${CLIENT_IDENTIFIER}.`,
       });
       setReconnecting(false);
+      void refreshSessionList("acp");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setSessionId(null);
       sessionIdRef.current = null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleNewSession = async () => {
+    const client = clientRef.current;
+    if (!client || client.getState() !== "ready") {
+      await handleConnectNew();
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      sessionIdRef.current = null;
+      await establishSession(client, "new");
+      void refreshSessionList("acp");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResume = async (row?: SessionSummary | null) => {
+    const target =
+      row ?? sessions.find((s) => sessionIdOf(s) === selectedListId) ?? null;
+    if (!target) {
+      setError("Select a session from the list to resume");
+      return;
+    }
+    const id = sessionIdOf(target);
+    const workCwd = sessionCwdOf(target) || cwdRef.current.trim() || "/tmp";
+    if (!id) {
+      setError("Selected row has no info.id");
+      return;
+    }
+
+    setError(null);
+    setBusy(true);
+    intentionalDisconnectRef.current = false;
+    try {
+      setCwd(workCwd);
+      cwdRef.current = workCwd;
+      sessionIdRef.current = id;
+      setSelectedListId(id);
+      savePrefs(workCwd, wsUrlRef.current);
+
+      const client = clientRef.current;
+      if (!client || client.getState() !== "ready") {
+        await connectInternal("resume");
+      } else {
+        await establishSession(client, "resume");
+      }
+      setReconnecting(false);
+      void refreshSessionList("acp");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -557,9 +772,18 @@ export default function App() {
               type="button"
               className="btn btn-primary"
               disabled={busy || !serverKey.trim() || connected || reconnecting}
-              onClick={() => void handleConnect()}
+              onClick={() => void handleConnectOnly()}
             >
-              Connect &amp; new session
+              Connect
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || !serverKey.trim() || reconnecting}
+              onClick={() => void handleConnectNew()}
+              title="Connect (if needed) and session/new"
+            >
+              New session
             </button>
             <button
               type="button"
@@ -573,14 +797,123 @@ export default function App() {
           <p className="hint">
             Auth uses <code>?server-key=</code> (browsers cannot set WS
             Authorization headers). Serve secret is kept in memory only — cwd /
-            WS URL prefs may be saved locally. On unexpected WS drop the SPA
-            re-initializes and <code>session/load</code>s the active session so
-            PR6a can drain pending permission / folder-trust RPCs. Host:{" "}
-            <code>grok web</code> or <code>agent serve --ui</code>. SessionUpdate
-            mapping: <code>MAPPING.md</code>.
+            WS URL prefs may be saved locally. After connect, the session list
+            prefers ACP <code>x.ai/session_summaries/*</code>; REST{" "}
+            <code>GET /api/sessions</code> is boot fallback. Resume uses{" "}
+            <code>session/load</code> with <code>info.id</code> +{" "}
+            <code>info.cwd</code> (TUI-created sessions interop). Unexpected WS
+            drop re-inits and reloads the active session. Host:{" "}
+            <code>grok web</code> / <code>agent serve --ui</code>. Mapping:{" "}
+            <code>MAPPING.md</code>.
           </p>
         </div>
         {error ? <div className="error-banner">{error}</div> : null}
+      </section>
+
+      <section className="panel session-list-panel">
+        <div className="session-list-header">
+          <h2>Sessions</h2>
+          <div className="row">
+            <button
+              type="button"
+              className="btn"
+              disabled={listLoading || !serverKey.trim() || busy}
+              onClick={() =>
+                void refreshSessionList(connected ? "acp" : "rest")
+              }
+            >
+              {listLoading ? "Loading…" : "Refresh list"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={
+                busy ||
+                listLoading ||
+                !selectedListId ||
+                !serverKey.trim() ||
+                reconnecting
+              }
+              onClick={() => void handleResume()}
+            >
+              Resume selected
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || !serverKey.trim() || reconnecting}
+              onClick={() => void handleNewSession()}
+            >
+              New session
+            </button>
+          </div>
+        </div>
+        <p className="hint session-list-meta">
+          Source:{" "}
+          {listSource ? (
+            <>
+              <code>{listSource}</code>
+              {listVia ? (
+                <>
+                  {" "}
+                  via <code>{listVia}</code>
+                </>
+              ) : null}
+            </>
+          ) : (
+            <span className="muted">not loaded (REST boot or connect first)</span>
+          )}
+          {" · "}
+          id field: <code>info.id</code> (same as TUI Summary)
+        </p>
+        {listError ? <div className="error-banner">{listError}</div> : null}
+        {sessions.length === 0 && !listLoading ? (
+          <p className="muted session-list-empty">
+            No sessions listed. Use Refresh (REST before connect, ACP after),
+            or start a new session.
+          </p>
+        ) : (
+          <ul className="session-list" role="listbox" aria-label="Session list">
+            {sessions.map((s) => {
+              const id = sessionIdOf(s);
+              const selected = id === selectedListId;
+              const active = id === sessionId;
+              return (
+                <li key={id}>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    className="session-row"
+                    data-selected={selected ? "true" : "false"}
+                    data-active={active ? "true" : "false"}
+                    onClick={() => setSelectedListId(id)}
+                    onDoubleClick={() => {
+                      void handleResume(s);
+                    }}
+                  >
+                    <div className="session-row-title">
+                      {sessionTitleOf(s)}
+                      {active ? (
+                        <span className="session-badge">active</span>
+                      ) : null}
+                    </div>
+                    <div className="session-row-meta">
+                      <span className="mono" title={id}>
+                        {id.slice(0, 12)}…
+                      </span>
+                      <span className="mono" title={sessionCwdOf(s)}>
+                        {sessionCwdOf(s)}
+                      </span>
+                      <span>{sessionMessageCountOf(s)} msgs</span>
+                      <span>{formatActivity(sessionActivityAtOf(s))}</span>
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       <section className="chat">
