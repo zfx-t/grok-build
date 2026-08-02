@@ -7,31 +7,25 @@ import {
   optionLabel,
   permissionToolTitle,
 } from "./acp/permissionOptions";
+import {
+  applySessionUpdate,
+  breakTextStreams,
+  createStreamCursor,
+  pushLocal,
+  uid,
+  type StreamCursor,
+  type TextRoleItem,
+  type TranscriptItem,
+} from "./acp/sessionUpdate";
 import type {
-  ContentBlock,
   FolderTrustRequestParams,
   JsonRpcId,
   PermissionOption,
   RequestPermissionParams,
   SessionNotificationParams,
 } from "./acp/types";
+import { Transcript } from "./components/Transcript";
 import "./App.css";
-
-type MsgRole =
-  | "user"
-  | "agent"
-  | "thought"
-  | "tool"
-  | "system"
-  | "permission"
-  | "trust";
-
-interface ChatMessage {
-  id: string;
-  role: MsgRole;
-  text: string;
-  resolved?: boolean;
-}
 
 /** Interactive reverse-RPC queued for bottom-sheet UI (FIFO). */
 type InteractivePrompt =
@@ -120,21 +114,6 @@ function clearStoredSession(): void {
   }
 }
 
-function textFromContent(content: ContentBlock | undefined): string {
-  if (!content) return "";
-  if (content.type === "text" && typeof content.text === "string") {
-    return content.text;
-  }
-  if (typeof (content as { text?: unknown }).text === "string") {
-    return (content as { text: string }).text;
-  }
-  return "";
-}
-
-function uid(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
 export default function App() {
   const prefs = useMemo(() => loadPrefs(), []);
   /** Serve secret stays in React state only — never localStorage. */
@@ -144,7 +123,7 @@ export default function App() {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<TranscriptItem[]>([]);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [streaming, setStreaming] = useState(false);
@@ -153,13 +132,7 @@ export default function App() {
 
   const clientRef = useRef<AcpClient | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const agentStreamIdRef = useRef<string | null>(null);
-  const thoughtStreamIdRef = useRef<string | null>(null);
-  /**
-   * When true, local UI already showed the user prompt; ignore host
-   * `user_message_chunk` echoes to avoid double rows (full mapping is PR7).
-   */
-  const skipUserEchoRef = useRef(false);
+  const streamCursorRef = useRef<StreamCursor>(createStreamCursor());
   /** Suppress auto-reconnect after explicit Disconnect. */
   const intentionalDisconnectRef = useRef(false);
   const reconnectInFlightRef = useRef(false);
@@ -186,17 +159,14 @@ export default function App() {
     wsUrlRef.current = wsUrl;
   }, [wsUrl]);
 
-  const pushMsg = useCallback((msg: Omit<ChatMessage, "id"> & { id?: string }) => {
-    const full: ChatMessage = { id: msg.id ?? uid(), ...msg };
-    setMessages((prev) => [...prev, full]);
-    return full.id;
-  }, []);
-
-  const appendTo = useCallback((id: string, chunk: string) => {
-    setMessages((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, text: m.text + chunk } : m)),
-    );
-  }, []);
+  const pushMsg = useCallback(
+    (msg: Omit<TextRoleItem, "id"> & { id?: string }) => {
+      const id = msg.id ?? uid();
+      setMessages((prev) => pushLocal(prev, { ...msg, id }).items);
+      return id;
+    },
+    [],
+  );
 
   const clearInteractiveQueue = useCallback(() => {
     setPromptQueue([]);
@@ -220,61 +190,18 @@ export default function App() {
       client.on("error", (err) => setError(err.message));
 
       client.on("sessionUpdate", (params: SessionNotificationParams) => {
-        const update = params.update;
-        const kind = update.sessionUpdate;
-
-        if (
-          kind === "agent_message_chunk" ||
-          kind === "agent_thought_chunk" ||
-          kind === "user_message_chunk"
-        ) {
-          const content = (update as { content?: ContentBlock }).content;
-          const chunk = textFromContent(content);
-          if (!chunk) return;
-
-          if (kind === "agent_message_chunk") {
-            thoughtStreamIdRef.current = null;
-            if (!agentStreamIdRef.current) {
-              agentStreamIdRef.current = pushMsg({ role: "agent", text: chunk });
-            } else {
-              appendTo(agentStreamIdRef.current, chunk);
-            }
-            return;
-          }
-          if (kind === "agent_thought_chunk") {
-            agentStreamIdRef.current = null;
-            if (!thoughtStreamIdRef.current) {
-              thoughtStreamIdRef.current = pushMsg({ role: "thought", text: chunk });
-            } else {
-              appendTo(thoughtStreamIdRef.current, chunk);
-            }
-            return;
-          }
-          if (skipUserEchoRef.current) {
-            skipUserEchoRef.current = false;
-            return;
-          }
-          pushMsg({ role: "user", text: chunk });
-          return;
-        }
-
-        if (kind === "tool_call" || kind === "tool_call_update") {
-          agentStreamIdRef.current = null;
-          thoughtStreamIdRef.current = null;
-          const title =
-            (update as { title?: string }).title ??
-            (update as { toolCallId?: string }).toolCallId ??
-            "tool";
-          const status = (update as { status?: string }).status ?? "";
-          pushMsg({
-            role: "tool",
-            text: `[${kind}] ${title}${status ? ` (${status})` : ""}`,
-          });
-        }
+        setMessages((prev) => {
+          const r = applySessionUpdate(
+            prev,
+            params.update,
+            streamCursorRef.current,
+          );
+          return r.items;
+        });
       });
 
       client.on("requestPermission", (id, params: RequestPermissionParams) => {
-        agentStreamIdRef.current = null;
+        breakTextStreams(streamCursorRef.current);
         const title = permissionToolTitle(params);
         const options = normalizePermissionOptions(params.options);
         const chatMsgId = pushMsg({
@@ -288,7 +215,7 @@ export default function App() {
       });
 
       client.on("folderTrust", (id, params: FolderTrustRequestParams) => {
-        agentStreamIdRef.current = null;
+        breakTextStreams(streamCursorRef.current);
         const chatMsgId = pushMsg({
           role: "trust",
           text: `Folder trust: ${params.cwd}`,
@@ -322,7 +249,7 @@ export default function App() {
         onUnexpectedCloseRef.current();
       });
     },
-    [appendTo, clearInteractiveQueue, pushMsg],
+    [clearInteractiveQueue, pushMsg],
   );
 
   const establishSession = useCallback(
@@ -464,6 +391,7 @@ export default function App() {
     try {
       // Fresh connect always creates a new session.
       sessionIdRef.current = null;
+      streamCursorRef.current = createStreamCursor();
       await connectInternal("new");
       pushMsg({
         role: "system",
@@ -492,8 +420,7 @@ export default function App() {
     setSessionId(null);
     sessionIdRef.current = null;
     clearStoredSession();
-    agentStreamIdRef.current = null;
-    thoughtStreamIdRef.current = null;
+    streamCursorRef.current = createStreamCursor();
     pushMsg({ role: "system", text: "Disconnected." });
   };
 
@@ -502,16 +429,14 @@ export default function App() {
     if (!text || !clientRef.current || !sessionId) return;
     setPrompt("");
     setError(null);
-    agentStreamIdRef.current = null;
-    thoughtStreamIdRef.current = null;
-    skipUserEchoRef.current = true;
+    breakTextStreams(streamCursorRef.current);
+    streamCursorRef.current.skipUserEcho = true;
     pushMsg({ role: "user", text });
     setStreaming(true);
     setBusy(true);
     try {
       const result = await clientRef.current.prompt(text);
-      agentStreamIdRef.current = null;
-      thoughtStreamIdRef.current = null;
+      breakTextStreams(streamCursorRef.current);
       if (result.stopReason) {
         pushMsg({
           role: "system",
@@ -540,15 +465,14 @@ export default function App() {
     if (!active || active.type !== "permission" || !clientRef.current) return;
     clientRef.current.selectPermission(active.rpcId, optionId);
     setMessages((prev) =>
-      prev.map((m) =>
-        m.id === active.chatMsgId
-          ? {
-              ...m,
-              resolved: true,
-              text: `${m.text}\n→ selected ${optionId}`,
-            }
-          : m,
-      ),
+      prev.map((m) => {
+        if (m.id !== active.chatMsgId || m.role !== "permission") return m;
+        return {
+          ...m,
+          resolved: true,
+          text: `${m.text}\n→ selected ${optionId}`,
+        };
+      }),
     );
     setPromptQueue((q) => q.slice(1));
   };
@@ -558,11 +482,14 @@ export default function App() {
     if (!active || active.type !== "trust" || !clientRef.current) return;
     clientRef.current.respondFolderTrust(active.rpcId, outcome);
     setMessages((prev) =>
-      prev.map((m) =>
-        m.id === active.chatMsgId
-          ? { ...m, resolved: true, text: `${m.text}\n→ ${outcome}` }
-          : m,
-      ),
+      prev.map((m) => {
+        if (m.id !== active.chatMsgId || m.role !== "trust") return m;
+        return {
+          ...m,
+          resolved: true,
+          text: `${m.text}\n→ ${outcome}`,
+        };
+      }),
     );
     setPromptQueue((q) => q.slice(1));
   };
@@ -649,7 +576,8 @@ export default function App() {
             WS URL prefs may be saved locally. On unexpected WS drop the SPA
             re-initializes and <code>session/load</code>s the active session so
             PR6a can drain pending permission / folder-trust RPCs. Host:{" "}
-            <code>grok web</code> or <code>agent serve --ui</code>.
+            <code>grok web</code> or <code>agent serve --ui</code>. SessionUpdate
+            mapping: <code>MAPPING.md</code>.
           </p>
         </div>
         {error ? <div className="error-banner">{error}</div> : null}
@@ -657,21 +585,7 @@ export default function App() {
 
       <section className="chat">
         <div className="messages">
-          {messages.length === 0 ? (
-            <p className="empty">
-              Connect with the host serve secret, then chat. Text updates stream
-              via <code>session/update</code>. Permission and folder-trust
-              prompts open as a bottom sheet.
-            </p>
-          ) : (
-            messages.map((m) => (
-              <div key={m.id} className={`msg ${m.role}`}>
-                <div className="role">{m.role}</div>
-                <div className="body">{m.text}</div>
-              </div>
-            ))
-          )}
-          <div ref={messagesEndRef} />
+          <Transcript items={messages} endRef={messagesEndRef} />
         </div>
         <div className="composer">
           <textarea

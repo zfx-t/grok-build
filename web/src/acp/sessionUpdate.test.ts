@@ -1,0 +1,327 @@
+import { describe, expect, it } from "vitest";
+import type { SessionUpdate } from "./types";
+import {
+  TOOL_OUTPUT_MAX_BYTES,
+  TRANSCRIPT_WINDOW_SIZE,
+  applySessionUpdate,
+  createStreamCursor,
+  extractToolOutput,
+  pushLocal,
+  safeStringify,
+  summarizeInput,
+  truncateToBytes,
+  windowTranscript,
+} from "./sessionUpdate";
+
+function applyAll(
+  updates: SessionUpdate[],
+  skipUserEcho = false,
+) {
+  let items: ReturnType<typeof applySessionUpdate>["items"] = [];
+  const cursor = createStreamCursor();
+  cursor.skipUserEcho = skipUserEcho;
+  for (const u of updates) {
+    const r = applySessionUpdate(items, u, cursor);
+    items = r.items;
+  }
+  return { items, cursor };
+}
+
+describe("truncateToBytes", () => {
+  it("passes through short text", () => {
+    const r = truncateToBytes("hello", 64);
+    expect(r.truncated).toBe(false);
+    expect(r.text).toBe("hello");
+    expect(r.originalBytes).toBe(5);
+  });
+
+  it("truncates large ASCII at maxBytes", () => {
+    const big = "a".repeat(TOOL_OUTPUT_MAX_BYTES + 1000);
+    const r = truncateToBytes(big);
+    expect(r.truncated).toBe(true);
+    expect(r.originalBytes).toBe(TOOL_OUTPUT_MAX_BYTES + 1000);
+    expect(r.text).toContain("[truncated:");
+    expect(r.text).toContain(String(TOOL_OUTPUT_MAX_BYTES));
+    // Marker is appended after the cut; cut itself is maxBytes of 'a'.
+    const withoutMarker = r.text.split("\n… [truncated")[0];
+    expect(new TextEncoder().encode(withoutMarker).length).toBe(
+      TOOL_OUTPUT_MAX_BYTES,
+    );
+  });
+
+  it("handles multi-byte UTF-8 without throwing", () => {
+    // Each emoji is 4 UTF-8 bytes.
+    const big = "😀".repeat(TOOL_OUTPUT_MAX_BYTES); // way over in bytes
+    const r = truncateToBytes(big, 100);
+    expect(r.truncated).toBe(true);
+    expect(r.text.includes("\uFFFD")).toBe(false);
+  });
+});
+
+describe("extractToolOutput", () => {
+  it("prefers rawOutput string", () => {
+    const r = extractToolOutput({ rawOutput: "out", content: [{ type: "text", text: "nope" }] });
+    expect(r.text).toBe("out");
+    expect(r.truncated).toBe(false);
+  });
+
+  it("truncates huge rawOutput", () => {
+    const r = extractToolOutput({
+      rawOutput: "x".repeat(TOOL_OUTPUT_MAX_BYTES + 50),
+    });
+    expect(r.truncated).toBe(true);
+    expect(r.text).toContain("truncated");
+  });
+
+  it("pulls text from content-wrapped blocks", () => {
+    const r = extractToolOutput({
+      content: [
+        { type: "content", content: { type: "text", text: "file body" } },
+      ],
+    });
+    expect(r.text).toBe("file body");
+  });
+});
+
+describe("summarizeInput", () => {
+  it("summarizes objects", () => {
+    expect(summarizeInput({ cmd: "ls" })).toContain("ls");
+  });
+
+  it("handles null", () => {
+    expect(summarizeInput(null)).toBe("");
+  });
+});
+
+describe("applySessionUpdate — chunks", () => {
+  it("coalesces agent_message_chunk", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Hello" },
+      },
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: " world" },
+      },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ role: "agent", text: "Hello world" });
+  });
+
+  it("coalesces thought separately from agent", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "think" },
+      },
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "say" },
+      },
+    ]);
+    expect(items.map((i) => i.role)).toEqual(["thought", "agent"]);
+  });
+
+  it("skips one user echo when skipUserEcho is set", () => {
+    const { items } = applyAll(
+      [
+        {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "echo" },
+        },
+        {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "real" },
+        },
+      ],
+      true,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ role: "user", text: "real" });
+  });
+});
+
+describe("applySessionUpdate — tool cards", () => {
+  it("creates a tool card and merges updates by toolCallId", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc1",
+        title: "Run ls",
+        kind: "execute",
+        status: "pending",
+        rawInput: { command: "ls -la" },
+        _meta: { "x.ai/tool": { name: "bash", kind: "execute" } },
+      } as SessionUpdate,
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc1",
+        status: "completed",
+        rawOutput: "total 0\n",
+      } as SessionUpdate,
+    ]);
+    expect(items).toHaveLength(1);
+    const tool = items[0];
+    expect(tool.role).toBe("tool");
+    if (tool.role !== "tool") return;
+    expect(tool.tool.toolCallId).toBe("tc1");
+    expect(tool.tool.name).toBe("bash");
+    expect(tool.tool.kind).toBe("execute");
+    expect(tool.tool.status).toBe("completed");
+    expect(tool.tool.inputSummary).toContain("ls");
+    expect(tool.tool.outputPreview).toContain("total 0");
+    expect(tool.tool.truncated).toBe(false);
+  });
+
+  it("truncates large tool output on the card", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-big",
+        title: "read",
+        status: "in_progress",
+      } as SessionUpdate,
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-big",
+        status: "completed",
+        rawOutput: "Z".repeat(TOOL_OUTPUT_MAX_BYTES + 200),
+      } as SessionUpdate,
+    ]);
+    const tool = items[0];
+    expect(tool.role).toBe("tool");
+    if (tool.role !== "tool") return;
+    expect(tool.tool.truncated).toBe(true);
+    expect(tool.tool.outputPreview).toContain("truncated");
+  });
+
+  it("creates a card from tool_call_update alone (late update)", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "late",
+        status: "failed",
+        title: "late tool",
+        rawOutput: "boom",
+      } as SessionUpdate,
+    ]);
+    expect(items[0].role).toBe("tool");
+    if (items[0].role !== "tool") return;
+    expect(items[0].tool.status).toBe("failed");
+    expect(items[0].tool.outputPreview).toBe("boom");
+  });
+});
+
+describe("applySessionUpdate — plan / mode / commands", () => {
+  it("maps plan entries", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Step 1", status: "completed", priority: "high" },
+          { content: "Step 2", status: "pending", priority: "medium" },
+        ],
+      } as SessionUpdate,
+    ]);
+    expect(items[0].role).toBe("plan");
+    if (items[0].role !== "plan") return;
+    expect(items[0].entries).toHaveLength(2);
+    expect(items[0].entries[0].content).toBe("Step 1");
+  });
+
+  it("maps available_commands_update", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "help" }, { name: "model" }],
+      } as SessionUpdate,
+    ]);
+    expect(items[0].role).toBe("commands");
+    if (items[0].role !== "commands") return;
+    expect(items[0].commands).toEqual(["help", "model"]);
+  });
+
+  it("maps current_mode_update", () => {
+    const { items } = applyAll([
+      {
+        sessionUpdate: "current_mode_update",
+        currentModeId: "ask",
+      } as SessionUpdate,
+    ]);
+    expect(items[0]).toMatchObject({ role: "mode", modeId: "ask" });
+  });
+});
+
+describe("applySessionUpdate — unknown variants", () => {
+  it("renders unsupported card without throwing", () => {
+    const weird = {
+      sessionUpdate: "tool_call_delta_chunk",
+      toolCallId: "x",
+      delta: "partial",
+    } as SessionUpdate;
+    const { items } = applyAll([weird]);
+    expect(items).toHaveLength(1);
+    expect(items[0].role).toBe("unsupported");
+    if (items[0].role !== "unsupported") return;
+    expect(items[0].sessionUpdate).toBe("tool_call_delta_chunk");
+    expect(items[0].rawJson).toContain("tool_call_delta_chunk");
+  });
+
+  it("handles null / missing sessionUpdate", () => {
+    const r1 = applySessionUpdate([], null as unknown as SessionUpdate, createStreamCursor());
+    expect(r1.items[0].role).toBe("unsupported");
+
+    const r2 = applySessionUpdate(
+      [],
+      { foo: 1 } as unknown as SessionUpdate,
+      createStreamCursor(),
+    );
+    expect(r2.items[0].role).toBe("unsupported");
+    if (r2.items[0].role === "unsupported") {
+      expect(r2.items[0].sessionUpdate).toBe("<missing>");
+    }
+  });
+
+  it("safeStringify survives circular-ish fallbacks", () => {
+    expect(safeStringify({ a: 1 })).toBe('{"a":1}');
+  });
+});
+
+describe("windowTranscript", () => {
+  it("shows all when under window", () => {
+    let items: ReturnType<typeof applySessionUpdate>["items"] = [];
+    for (let i = 0; i < 10; i++) {
+      const r = pushLocal(items, { role: "system", text: `m${i}` });
+      items = r.items;
+    }
+    const w = windowTranscript(items, { windowSize: 20 });
+    expect(w.hiddenCount).toBe(0);
+    expect(w.visible).toHaveLength(10);
+  });
+
+  it("tails to windowSize when longer", () => {
+    let items: ReturnType<typeof applySessionUpdate>["items"] = [];
+    for (let i = 0; i < TRANSCRIPT_WINDOW_SIZE + 15; i++) {
+      const r = pushLocal(items, { role: "system", text: `m${i}` });
+      items = r.items;
+    }
+    const w = windowTranscript(items);
+    expect(w.hiddenCount).toBe(15);
+    expect(w.visible).toHaveLength(TRANSCRIPT_WINDOW_SIZE);
+    if (w.visible[0].role === "system") {
+      expect(w.visible[0].text).toBe("m15");
+    }
+  });
+
+  it("showAll reveals everything", () => {
+    let items: ReturnType<typeof applySessionUpdate>["items"] = [];
+    for (let i = 0; i < 200; i++) {
+      const r = pushLocal(items, { role: "system", text: `m${i}` });
+      items = r.items;
+    }
+    const w = windowTranscript(items, { showAll: true });
+    expect(w.hiddenCount).toBe(0);
+    expect(w.visible).toHaveLength(200);
+  });
+});

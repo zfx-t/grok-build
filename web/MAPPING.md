@@ -1,0 +1,112 @@
+# SessionUpdate → UI mapping
+
+Normative SPA mapping for ACP `session/update` notifications
+(`params.update.sessionUpdate`). Hand-written TypeScript types live in
+`src/acp/types.ts`; pure reducers in `src/acp/sessionUpdate.ts`.
+
+**Pinned protocol:** host `agent-client-protocol` **0.10.x** / schema ~**0.11**  
+(wire: camelCase fields, `sessionUpdate` tag in **snake_case**).
+
+This table is the SPA contract (Key Decision 14). It mirrors pager headless
+reducer **semantics** but does **not** import pager `pub(crate)` types.
+
+## Mapping table
+
+| ACP `sessionUpdate` | UI surface | Notes |
+|---------------------|------------|--------|
+| `user_message_chunk` | User bubble (stream append) | Host may echo the local prompt; SPA skips one echo when it already rendered the user row. |
+| `agent_message_chunk` | Agent bubble (stream append) | Closes open thought stream. Chunks coalesce into one bubble until another update kind breaks the stream. |
+| `agent_thought_chunk` | Collapsible **thinking** card | Collapsed by default after stream ends; expanded while streaming. |
+| `tool_call` | **Tool card** (create / replace) | Keyed by `toolCallId`. Shows title, status, kind/name, input summary. |
+| `tool_call_update` | **Tool card** (merge) | Same `toolCallId`. Updates status, content, `rawOutput` / `rawInput`. Large payload **truncated at 64 KiB**. |
+| `plan` | Inline plan card | Renders `entries[]` (`content`, `status`, `priority`). Full replace per ACP. |
+| `available_commands_update` | Compact system-style chip row | Slash source for Phase 2; MVP lists command names only. |
+| `current_mode_update` | System line | Shows `currentModeId`. |
+| `config_option_update` | System line | Count of `configOptions` (details Phase 2). |
+| `session_info_update` | System line | Title / metadata snippet when present. |
+| **unknown / XAI extras** | Generic **unsupported update** card | Collapsed raw JSON; **must never crash** the transcript. |
+
+### XAI extension updates (non-exhaustive)
+
+Host may emit `x.ai/*` or custom `sessionUpdate` strings (e.g.
+`tool_call_delta_chunk`, `subagent_finished`, `pending_interaction`). These
+are **not** first-class MVP cards — they fall through to the generic
+unsupported card with the raw JSON payload.
+
+## Tool card fields
+
+| Source field (wire) | Card field |
+|---------------------|------------|
+| `toolCallId` | Stable merge key |
+| `title` | Card title |
+| `kind` / `_meta["x.ai/tool"].kind` | Kind chip (`read`, `edit`, `execute`, …) |
+| `_meta["x.ai/tool"].name` → else `title` → else `kind` → `"tool"` | Tool name |
+| `status` | `pending` / `in_progress` / `completed` / `failed` (and future tokens) |
+| `rawInput` | Input summary (compact JSON / string, short) |
+| `rawOutput` + `content` | Output preview, **≤ 64 KiB** UTF-8 after truncation |
+| `locations[]` | Optional path chips |
+
+### 64 KiB truncation
+
+Constant: `TOOL_OUTPUT_MAX_BYTES = 65536` (`src/acp/sessionUpdate.ts`).
+
+1. Prefer stringifying `rawOutput` when present; else extract text from
+   `content` blocks; else empty.
+2. Measure UTF-8 byte length (`TextEncoder`).
+3. If over limit, keep a valid UTF-8 prefix of 64 KiB and append  
+   `… [truncated: showing N of M bytes]`.
+4. Set `truncated: true` on the card so the UI can badge “truncated”.
+
+Truncation is **display-only** — the host still holds full tool results.
+
+## Streaming rules
+
+1. Consecutive `agent_message_chunk` append to the same agent item.
+2. Consecutive `agent_thought_chunk` append to the same thought item.
+3. Any non-chunk update (tool / plan / mode / …) **breaks** both stream
+   cursors so the next chunk starts a new bubble.
+4. `tool_call` for an existing `toolCallId` updates in place (session/load
+   replay may re-emit).
+5. `tool_call_update` without a prior card **creates** a card (load / late
+   update safety).
+
+## Unknown variants (no-crash invariant)
+
+```ts
+// sessionUpdate not in the known set →
+{ role: "unsupported", sessionUpdate, rawJson: JSON.stringify(update) }
+```
+
+- Parsing uses defensive field access (`typeof` / optional chaining).
+- Missing `sessionUpdate` → `"<missing>"`.
+- Circular / non-JSON values stringified with a try/catch fallback.
+- Render path never throws: raw JSON sits in a `<details>` block.
+
+## Transcript windowing
+
+Long sessions can grow large. MVP uses **simple tail windowing** (no extra
+deps):
+
+| Constant | Default | Meaning |
+|----------|---------|---------|
+| `TRANSCRIPT_WINDOW_SIZE` | `120` | When more items exist, render only the last N unless the user expands. |
+
+UI shows “Show earlier (K)” when `items.length > WINDOW`. Not a true virtual
+DOM list; enough for phone dogfood without jank on typical transcripts.
+
+## Implementation map
+
+| Concern | Path |
+|---------|------|
+| Types | `src/acp/types.ts` |
+| Pure apply / truncate | `src/acp/sessionUpdate.ts` |
+| Unit tests | `src/acp/sessionUpdate.test.ts` |
+| Render (cards + window) | `src/components/Transcript.tsx` |
+| Wire into SPA | `src/App.tsx` |
+
+## Out of scope (later PRs)
+
+- Full markdown / syntax highlight parity with TUI
+- Slash command palette (consumes `available_commands_update`)
+- Shared TS codegen from ACP crate
+- True virtualization (`@tanstack/virtual`) if windowing proves insufficient

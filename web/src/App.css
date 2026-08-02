@@ -194,6 +194,235 @@
   font-size: 0.85rem;
 }
 
+/* ── Tool cards (PR7) ───────────────────────────────────────────────────── */
+
+.tool-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.tool-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+
+.tool-card-header:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.tool-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  font-weight: 600;
+  color: var(--tool);
+  min-width: 0;
+  word-break: break-word;
+}
+
+.tool-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+}
+
+.tool-chevron {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  margin-left: 0.15rem;
+}
+
+.tool-card-body {
+  padding: 0 0.7rem 0.65rem;
+  border-top: 1px solid var(--border);
+}
+
+.tool-line {
+  display: flex;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  margin-top: 0.45rem;
+}
+
+.tool-block {
+  margin-top: 0.5rem;
+}
+
+.tool-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 0.2rem;
+}
+
+.tool-pre {
+  margin: 0;
+  padding: 0.45rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 14rem;
+  overflow: auto;
+  color: var(--text);
+}
+
+.tool-locations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.45rem;
+}
+
+.tool-id {
+  margin-top: 0.4rem;
+  font-size: 0.7rem;
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+.chip.kind {
+  color: var(--text-muted);
+}
+
+.chip.status {
+  text-transform: lowercase;
+}
+
+.chip.truncate-badge {
+  border-color: var(--tool);
+  color: var(--tool);
+}
+
+.tool-status-ok .chip.status {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+.tool-status-fail .chip.status {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.tool-status-run .chip.status {
+  border-color: var(--tool);
+  color: var(--tool);
+}
+
+/* ── Thought / plan / unsupported ───────────────────────────────────────── */
+
+.thought-card {
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 0.4rem 0.65rem;
+}
+
+.thought-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+
+.thought-body {
+  margin-top: 0.35rem;
+}
+
+.thought-preview {
+  font-size: 0.8rem;
+  margin-top: 0.2rem;
+  font-style: italic;
+}
+
+.plan-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.55rem 0.75rem;
+  background: var(--bg);
+}
+
+.plan-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+}
+
+.plan-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+
+.plan-content {
+  flex: 1 1 auto;
+}
+
+.unsupported-card {
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 0.45rem 0.65rem;
+  background: var(--bg);
+  font-size: 0.85rem;
+}
+
+.unsupported-card summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.unsupported-kind {
+  font-size: 0.8rem;
+  color: var(--tool);
+}
+
+.raw-json {
+  margin-top: 0.45rem;
+  max-height: 12rem;
+}
+
+.commands-card {
+  font-size: 0.9rem;
+}
+
+.muted-chip {
+  color: var(--text-muted);
+}
+
+.transcript-window-btn {
+  align-self: center;
+  font-size: 0.8rem;
+  margin: 0.25rem 0;
+}
+
 .msg.permission,
 .msg.trust {
   border: 1px solid var(--border);

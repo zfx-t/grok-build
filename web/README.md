@@ -76,6 +76,7 @@ CI embed path (feature `web-ui`): build this package first so
 
 ```text
 web/
+  MAPPING.md                   # SessionUpdate → UI normative table (PR7)
   src/
     acp/
       identity.ts              # grok-build-web constants
@@ -83,8 +84,12 @@ web/
       initialize.test.ts
       permissionOptions.ts     # dynamic option label/kind helpers (tested)
       permissionOptions.test.ts
+      sessionUpdate.ts         # pure SessionUpdate apply + 64KB truncate (tested)
+      sessionUpdate.test.ts
       types.ts                 # locked hand-written ACP types (+ session/load)
       client.ts                # WebSocket JSON-RPC client
+    components/
+      Transcript.tsx           # windowed list, tool/thought/unsupported cards
     App.tsx                    # connect, chat, sheets, reconnect
     main.tsx
   dist/                        # vite build output (served by host)
@@ -106,13 +111,28 @@ web/
 | Stop | Composer **Stop** → `session/cancel` notification. |
 | Reconnect | Unexpected WS drop → re-`initialize` → `session/load` active session (id in memory + `sessionStorage`). UI ready for PR6a drained reverse-RPCs. |
 
-Identity + folder-trust capability placement is covered by `npm test`
-(`initialize.test.ts`, `permissionOptions.test.ts`).
+## Transcript + tool cards (PR7)
+
+| Surface | Behavior |
+|---------|----------|
+| Mapping table | Documented in **`MAPPING.md`**; pure apply in `sessionUpdate.ts`. |
+| Agent / user text | Streaming chunks coalesce into bubbles. |
+| Thinking | Collapsible thought cards (`agent_thought_chunk`). |
+| Tool call | Card keyed by `toolCallId` (title, name, kind, status, input). |
+| Tool update | Merges status / output; **output truncated at 64 KiB** UTF-8. |
+| Plan / mode / commands | Inline cards / system lines. |
+| Unknown variants | Generic collapsible “unsupported update” + raw JSON — **no crash**. |
+| Long transcripts | Simple tail window (`TRANSCRIPT_WINDOW_SIZE = 120`) with “Show earlier”. |
+
+Identity, permission options, and SessionUpdate mapping are covered by
+`npm test` (`initialize.test.ts`, `permissionOptions.test.ts`,
+`sessionUpdate.test.ts`).
 
 ## MVP scope
 
 Scaffold + ACP client + identity + connect + session/new + session/load on
-reconnect + prompt + scrollback + dynamic permission / folder-trust sheets.
+reconnect + prompt + SessionUpdate transcript mapping + tool cards + dynamic
+permission / folder-trust sheets.
 
-Out of scope (later PRs): full SessionUpdate mapping table, pair tickets,
-session list REST UI, CSP / mobile pair auth.
+Out of scope (later PRs): pair tickets, session list REST UI, CSP / mobile pair
+auth, full markdown parity, true virtual DOM list.

@@ -223,6 +223,10 @@ export interface ContentChunkUpdate {
   _meta?: AcpMeta;
 }
 
+/**
+ * Wire shape for `tool_call` and flattened `tool_call_update`
+ * (ACP ToolCallUpdate fields are `#[serde(flatten)]` onto the update object).
+ */
 export interface ToolCallUpdate {
   sessionUpdate: "tool_call" | "tool_call_update";
   toolCallId?: string;
@@ -230,13 +234,42 @@ export interface ToolCallUpdate {
   kind?: string;
   status?: string;
   rawInput?: unknown;
+  rawOutput?: unknown;
   content?: unknown;
+  locations?: Array<{ path?: string; line?: number; [k: string]: unknown }>;
+  _meta?: AcpMeta;
   [k: string]: unknown;
+}
+
+export interface PlanUpdate {
+  sessionUpdate: "plan";
+  entries?: Array<{
+    content?: string;
+    status?: string;
+    priority?: string;
+    [k: string]: unknown;
+  }>;
+  _meta?: AcpMeta;
+}
+
+export interface AvailableCommandsUpdate {
+  sessionUpdate: "available_commands_update";
+  availableCommands?: Array<{ name?: string; [k: string]: unknown }>;
+  _meta?: AcpMeta;
+}
+
+export interface CurrentModeUpdate {
+  sessionUpdate: "current_mode_update";
+  currentModeId?: string;
+  _meta?: AcpMeta;
 }
 
 export type SessionUpdate =
   | ContentChunkUpdate
   | ToolCallUpdate
+  | PlanUpdate
+  | AvailableCommandsUpdate
+  | CurrentModeUpdate
   | { sessionUpdate: SessionUpdateKind; [k: string]: unknown };
 
 export interface SessionNotificationParams {
