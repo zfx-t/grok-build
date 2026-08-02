@@ -58,6 +58,8 @@ src/
 
 ## Docs
 
+- [User guide index](docs/user-guide/README.md) — full numbered guide
+- [Web UI](docs/user-guide/25-web-ui.md) — `grok web`, Day-0 checklist, dual secrets, pair/ticket, remote tunnels
 - [Terminal Support & Troubleshooting](docs/user-guide/21-terminal-support.md) — tmux/SSH truecolor, clipboard, mouse, diagnostics, `/doctor`
 - [Hooks & Plugins Guide](docs/hooks-and-plugins.md) — managing hooks, plugins, and marketplace sources
 - [Custom Hooks Guide](docs/custom-hooks.md) — creating, configuring, and writing your own hooks

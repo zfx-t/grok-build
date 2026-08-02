@@ -1,5 +1,11 @@
 # Changelog
 
+# Unreleased
+
+## Documentation
+
+- **Web UI user guide** (`docs/user-guide/25-web-ui.md`): Day-0 host checklist, dual-secret model (serve secret/ticket vs host model credentials), pair vs master secret, and remote access via Tailscale / Cloudflare Tunnel (prefer tunnels over weak public binds).
+
 # 0.2.117 — 2026-07-30
 
 ## Features

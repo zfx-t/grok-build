@@ -92,6 +92,8 @@ Clients connect over WebSocket and authenticate with the secret token (`Authoriz
 
 The process keeps state across client reconnects. Permissions match other entry points; see [Permissions and safety](22-permissions-and-safety.md).
 
+To host the **browser UI** on the same process, use `grok web` (or `grok agent serve --ui`). That path covers Day-0 host setup, pair/ticket auth, dual-secret model (serve access vs model credentials), and remote access via Tailscale or Cloudflare Tunnel — see [Web UI](25-web-ui.md).
+
 ---
 
 ## WebSocket relay
