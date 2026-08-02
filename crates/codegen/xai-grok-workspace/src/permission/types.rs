@@ -126,8 +126,14 @@ pub enum ClientType {
     ///
     /// **Must not** be confused with [`ClientType::GrokWeb`] (cloud product): wrong
     /// telemetry labels and permission sets. MVP permission options match Generic
-    /// (no `enable-always-approve` prepend). Telemetry uses a distinct
-    /// `"build-web"` feedback label, not cloud `"web"`.
+    /// (no `enable-always-approve` prepend).
+    ///
+    /// Workspace helpers expose distinct labels (`user_agent_label` =
+    /// `"grok-build-web"`, `feedback_label` = `"build-web"`) so callers never
+    /// inherit cloud `"web"`. Live feedback-proxy submit currently maps this
+    /// variant to proxy `Agent` (interim; no dedicated proxy enum yet) — see
+    /// shell `feedback_proxy_client_type`. Product metrics as Build Web require
+    /// a follow-up proxy variant or wiring `feedback_label` through.
     #[serde(rename = "grok-build-web", alias = "grok_build_web")]
     GrokBuildWeb,
 }
@@ -154,7 +160,8 @@ impl ClientType {
             Some("grok-desktop") => Self::Desktop,
             Some("grok-pager") => Self::GrokPager,
             // Local Build SPA — never collapse onto GrokWeb (cloud).
-            Some("grok-build-web") => Self::GrokBuildWeb,
+            // Accept underscore form for parity with serde alias.
+            Some("grok-build-web") | Some("grok_build_web") => Self::GrokBuildWeb,
             _ => Self::Generic,
         }
     }
@@ -701,9 +708,18 @@ mod tests {
             ClientType::from_client_identifier(Some("grok-build-web")),
             ClientType::GrokBuildWeb,
         );
+        // Underscore form matches serde alias for defensive parity.
+        assert_eq!(
+            ClientType::from_client_identifier(Some("grok_build_web")),
+            ClientType::GrokBuildWeb,
+        );
         // Must never collapse onto the cloud product variant.
         assert_ne!(
             ClientType::from_client_identifier(Some("grok-build-web")),
+            ClientType::GrokWeb,
+        );
+        assert_ne!(
+            ClientType::from_client_identifier(Some("grok_build_web")),
             ClientType::GrokWeb,
         );
         assert_eq!(

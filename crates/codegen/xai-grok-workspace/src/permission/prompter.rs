@@ -1462,22 +1462,24 @@ mod tests {
         }
     }
 
-    /// MVP: GrokBuildWeb uses the Generic-class option sets (bash/edit/MCP),
-    /// never the fancy TUI rows and never enable-always-approve.
+    /// MVP: GrokBuildWeb uses the Generic-class option sets (bash/edit/MCP/
+    /// web_fetch), never the fancy TUI rows and never enable-always-approve.
     #[test]
     fn grok_build_web_uses_generic_class_permission_options() {
         let p = prompter(ClientType::GrokBuildWeb);
         let generic = prompter(ClientType::Generic);
 
+        let option_ids =
+            |opts: &IndexMap<acp::PermissionOptionId, acp::PermissionOption>| -> Vec<String> {
+                opts.keys().map(|k| k.0.as_ref().to_owned()).collect()
+            };
+
         let bash = AccessKind::Bash("ls -la".to_owned());
         let bash_opts = p.build_options(&bash);
         let generic_bash = generic.build_options(&bash);
         assert_eq!(
-            bash_opts.keys().map(|k| k.0.as_ref()).collect::<Vec<_>>(),
-            generic_bash
-                .keys()
-                .map(|k| k.0.as_ref())
-                .collect::<Vec<_>>(),
+            option_ids(&bash_opts),
+            option_ids(&generic_bash),
             "GrokBuildWeb bash options must match Generic",
         );
         assert!(
@@ -1485,11 +1487,47 @@ mod tests {
             "GrokBuildWeb must not get TUI allow-always-command",
         );
 
+        let edit = AccessKind::Edit("write".to_owned());
+        let edit_opts = p.build_options(&edit);
+        let generic_edit = generic.build_options(&edit);
+        assert_eq!(
+            option_ids(&edit_opts),
+            option_ids(&generic_edit),
+            "GrokBuildWeb edit options must match Generic",
+        );
+        assert!(
+            !edit_opts.contains_key(&enable_always_approve_id()),
+            "GrokBuildWeb edit must not see enable-always-approve",
+        );
+
+        let fetch = AccessKind::WebFetch("https://example.com/a".to_owned());
+        let fetch_opts = p.build_options(&fetch);
+        let generic_fetch = generic.build_options(&fetch);
+        assert_eq!(
+            option_ids(&fetch_opts),
+            option_ids(&generic_fetch),
+            "GrokBuildWeb web_fetch options must match Generic",
+        );
+        assert!(
+            has_option(&fetch_opts, "allow-always-domain"),
+            "GrokBuildWeb web_fetch must include allow-always-domain (remember gate on)",
+        );
+        assert!(
+            !fetch_opts.contains_key(&enable_always_approve_id()),
+            "GrokBuildWeb web_fetch must not see enable-always-approve",
+        );
+
         let mcp = AccessKind::MCPTool {
             name: "linear__list".to_owned(),
             input: serde_json::Value::Null,
         };
         let mcp_opts = p.build_options(&mcp);
+        let generic_mcp = generic.build_options(&mcp);
+        assert_eq!(
+            option_ids(&mcp_opts),
+            option_ids(&generic_mcp),
+            "GrokBuildWeb MCP options must match Generic",
+        );
         assert!(
             mcp_opts.contains_key(&acp::PermissionOptionId::new("always-allow")),
             "GrokBuildWeb MCP must use Generic fallback always-allow",
