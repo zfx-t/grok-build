@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::thread;
 
 use axum::{
-    Router,
+    Json, Router,
     extract::{
         ConnectInfo, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -65,14 +65,30 @@ pub struct ServerConfig {
     pub secret: String,
 }
 
-/// Shared state for the WebSocket server.
+/// Shared state for the WebSocket / HTTP server.
 struct ServerState {
     agent_config: AgentConfig,
     secret: String,
+    /// Bind address reported by `/api/health` (and used for logging).
+    bind_addr: SocketAddr,
     /// Channel to send new WebSocket connections to the persistent agent thread.
     /// Lazily initialised on first connection; protected by a tokio Mutex so the
     /// axum handler (which is `Send`) can acquire it.
     agent_conn_tx: tokio::sync::Mutex<Option<mpsc::UnboundedSender<NewConnectionChannels>>>,
+}
+
+/// JSON body for `GET /api/health`.
+///
+/// Kept intentionally small in PR1; later PRs may extend with host-auth / SPA
+/// build id fields without changing the existing keys.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub bind: String,
+    pub version: String,
+    /// Best-effort host model-credential presence. PR1 stubs this as `false`
+    /// (wiring AuthManager into serve without spawning the agent is deferred).
+    pub authenticated: bool,
 }
 
 /// Channels bridging a single WebSocket connection to the agent thread.
@@ -105,6 +121,19 @@ fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &s
     }
 
     false
+}
+
+/// Liveness / boot helper for web and ops clients.
+///
+/// Unauthenticated by design: reports only that the process is up and the bind
+/// address/version. Does not reveal the serve secret.
+async fn health_handler(State(state): State<Arc<ServerState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_string(),
+        bind: state.bind_addr.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        authenticated: false,
+    })
 }
 
 /// WebSocket upgrade handler with authentication.
@@ -440,6 +469,28 @@ fn setup_acp_connection(
     });
 }
 
+/// Build the composable axum [`Router`] for agent serve.
+///
+/// Routes (PR1):
+/// - `GET /ws` — authenticated ACP WebSocket (Bearer or `?server-key=`)
+/// - `GET /api/health` — unauthenticated liveness JSON
+///
+/// Later PRs can nest additional `/api/*` routes and a static SPA fallback onto
+/// this router without rewriting `run_agent_server`.
+pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> Router {
+    let state = Arc::new(ServerState {
+        agent_config,
+        secret: config.secret.clone(),
+        bind_addr: config.bind_addr,
+        agent_conn_tx: tokio::sync::Mutex::new(None),
+    });
+
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/api/health", get(health_handler))
+        .with_state(state)
+}
+
 /// Run the agent WebSocket server.
 ///
 /// This starts a WebSocket server that accepts authenticated connections from
@@ -463,22 +514,16 @@ pub async fn run_agent_server(
     config: ServerConfig,
     agent_config: AgentConfig,
 ) -> anyhow::Result<()> {
-    let state = Arc::new(ServerState {
-        agent_config,
-        secret: config.secret,
-        agent_conn_tx: tokio::sync::Mutex::new(None),
-    });
+    let bind_addr = config.bind_addr;
+    let app = build_agent_router(&config, agent_config);
 
-    let app = Router::new()
-        .route("/ws", get(ws_handler))
-        .with_state(state);
-
-    let listener = TcpListener::bind(config.bind_addr).await?;
-    info!("Agent server listening on ws://{}/ws", config.bind_addr);
+    let listener = TcpListener::bind(bind_addr).await?;
+    info!("Agent server listening on ws://{}/ws", bind_addr);
+    info!("Health endpoint: http://{}/api/health", bind_addr);
     info!(
         "Clients should connect with: --remote ws://{}:{}/ws --secret <token>",
-        config.bind_addr.ip(),
-        config.bind_addr.port()
+        bind_addr.ip(),
+        bind_addr.port()
     );
 
     axum::serve(
@@ -488,4 +533,158 @@ pub async fn run_agent_server(
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{client::IntoClientRequest, http::header::AUTHORIZATION},
+    };
+
+    fn test_config(bind_addr: SocketAddr, secret: &str) -> ServerConfig {
+        ServerConfig {
+            bind_addr,
+            secret: secret.to_string(),
+        }
+    }
+
+    /// Spin up `build_agent_router` on an ephemeral port; return the bound addr.
+    async fn spawn_test_server(secret: &str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = test_config(addr, secret);
+        // Minimal agent config — authenticated WS may spawn the agent thread;
+        // unauthorized / health paths never do.
+        let app = build_agent_router(&config, AgentConfig::default());
+
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Brief settle so the accept loop is ready.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        addr
+    }
+
+    #[test]
+    fn validate_auth_accepts_bearer_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer test-secret"),
+        );
+        let query = WsQueryParams::default();
+        assert!(validate_auth(&headers, &query, "test-secret"));
+    }
+
+    #[test]
+    fn validate_auth_accepts_server_key_query() {
+        let headers = HeaderMap::new();
+        let query = WsQueryParams {
+            server_key: Some("test-secret".to_string()),
+        };
+        assert!(validate_auth(&headers, &query, "test-secret"));
+    }
+
+    #[test]
+    fn validate_auth_rejects_missing_and_wrong_secret() {
+        let headers = HeaderMap::new();
+        let query = WsQueryParams::default();
+        assert!(!validate_auth(&headers, &query, "test-secret"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer wrong-secret"),
+        );
+        assert!(!validate_auth(&headers, &query, "test-secret"));
+
+        let query = WsQueryParams {
+            server_key: Some("wrong".to_string()),
+        };
+        assert!(!validate_auth(&HeaderMap::new(), &query, "test-secret"));
+    }
+
+    #[test]
+    fn validate_auth_prefers_bearer_over_query() {
+        // Wire format: Authorization Bearer is checked first; query is fallback.
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer correct"));
+        let query = WsQueryParams {
+            server_key: Some("also-present".to_string()),
+        };
+        assert!(validate_auth(&headers, &query, "correct"));
+        assert!(!validate_auth(&headers, &query, "also-present"));
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_returns_ok_json() {
+        let secret = "health-test-secret";
+        let addr = spawn_test_server(secret).await;
+
+        let url = format!("http://{addr}/api/health");
+        let body: HealthResponse = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect("health request")
+            .error_for_status()
+            .expect("health status")
+            .json()
+            .await
+            .expect("health json");
+
+        assert_eq!(body.status, "ok");
+        assert_eq!(body.bind, addr.to_string());
+        assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
+        // PR1 stubs host auth; field must be present for clients.
+        assert!(!body.authenticated);
+    }
+
+    #[tokio::test]
+    async fn ws_route_rejects_unauthenticated_and_wrong_secret() {
+        // Live HTTP smoke that `/ws` still exists and enforces the serve secret.
+        // Successful upgrade is covered by `validate_auth_*` unit tests without
+        // spawning MvpAgent (zero-regression gate for remote TUI wire format).
+        let secret = "ws-auth-regression-secret";
+        let addr = spawn_test_server(secret).await;
+
+        // Missing auth → connection failure / non-101.
+        let bare = format!("ws://{addr}/ws");
+        let bare_result = connect_async(&bare).await;
+        assert!(
+            bare_result.is_err(),
+            "unauthenticated /ws must be rejected, got {bare_result:?}"
+        );
+
+        // Wrong server-key query (historical remote TUI wire format).
+        let wrong_q = format!("ws://{addr}/ws?server-key=not-the-secret");
+        let wrong_result = connect_async(&wrong_q).await;
+        assert!(
+            wrong_result.is_err(),
+            "wrong server-key must be rejected, got {wrong_result:?}"
+        );
+
+        // Wrong Bearer header.
+        let mut req = format!("ws://{addr}/ws")
+            .into_client_request()
+            .expect("ws request");
+        req.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer not-the-secret"),
+        );
+        let wrong_bearer = connect_async(req).await;
+        assert!(
+            wrong_bearer.is_err(),
+            "wrong Bearer must be rejected, got {wrong_bearer:?}"
+        );
+    }
 }
