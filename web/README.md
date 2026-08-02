@@ -1,74 +1,104 @@
-# Grok Build Web UI (static assets)
+# Grok Build Web (`xai-grok-web`)
 
-Hosting infrastructure for `grok web` / `agent serve --ui`. The full React SPA
-lands in a later PR; this directory holds the embed policy and a minimal
-`dist/` placeholder so `--features web-ui` builds succeed.
+Browser SPA for the local Grok Build host agent. Talks **ACP over WebSocket**
+to `GET /ws` with identity:
 
-## Runtime resolution (when UI is enabled)
+| Field | Value |
+|-------|--------|
+| `clientInfo.name` | `grok-build-web` |
+| `params._meta.clientIdentifier` | **`grok-build-web`** (**not** `grok-web`) |
+| Folder trust capability | `clientCapabilities._meta["x.ai/folderTrust"].interactive = true` |
 
-Order is fixed; first match wins:
+Hand-written TypeScript ACP types live under `src/acp/` (no codegen). They are
+locked against host `agent-client-protocol` **0.10.x**.
 
-1. **`ServerConfig.static_dir`** — if set to an existing directory (tests /
-   future CLI flags), serve it with `ServeDir` + SPA fallback.
-2. **`GROK_WEB_DIST`** — if set to an existing directory, same as above.
-   Ideal for local Vite/dev builds without recompiling.
-3. **Cargo feature `web-ui`** — if enabled at compile time, serve the
-   embedded `web/dist` assets (currently a minimal `index.html`).
-4. **Built-in placeholder HTML** — if none of the above apply, serve the
-   in-binary placeholder from PR3.
+This package builds into **`web/dist`**, which PR4 serves via:
 
-If a chosen static directory has no `index.html`, the server still uses it
-(for assets) but logs a warning that SPA fallback will 404 until one is added.
+1. `ServerConfig.static_dir`
+2. env **`GROK_WEB_DIST`** (e.g. `web/dist`)
+3. cargo feature **`web-ui`** embed of `web/dist/index.html`
+4. built-in placeholder
 
-UI is off by default for bare `agent serve`. Enable with `--ui`,
-`GROK_WEB_UI=1`, or the `grok web` entrypoint (unless `--no-ui`).
-
-## Middleware / route order
-
-```text
-GET /ws                 — authenticated ACP WebSocket
-GET /ws/{*rest}         — 404 (not SPA)
-nest /api
-  GET /health           — liveness JSON
-  fallback              — 404 JSON for unregistered /api/*
-fallback ServeDir / SPA index   — client routes only
-```
-
-Reserved prefixes **`/api`** and **`/ws`** never fall through to SPA
-`index.html`. Unregistered paths under those prefixes return **404** (JSON),
-including e.g. `GET /api/sessions` before that route exists.
-
-## Local development (no embed)
+## Dev
 
 ```bash
-# After a real SPA build writes hashed assets here:
-export GROK_WEB_DIST="$PWD/web/dist"
-cargo run -p xai-grok-pager-bin -- web --bind 127.0.0.1:0
+cd web
+npm install
+npm test          # identity / folder-trust initialize shape
+npm run dev
+```
+
+The serve secret is kept in memory only (not written to `localStorage`).
+Non-secret prefs (cwd, optional WS URL) may be saved in the browser.
+
+Vite defaults to `http://127.0.0.1:5173` and proxies `/api` + `/ws` to
+`http://127.0.0.1:2419` (override with `GROK_WEB_DEV_PROXY`).
+
+On the host (separate terminal):
+
+```bash
+# from repo root — enable UI and set a known secret for local dogfood
+export GROK_AGENT_SECRET='local-dev-secret-ok'   # ≥12 chars on loopback
+export GROK_WEB_DIST="$PWD/web/dist"             # optional if using Vite proxy only
+# cargo run -p xai-grok-pager-bin -- web --bind 127.0.0.1:2419
 # or: grok web
 ```
 
-## CI / release embed
+Open the Vite URL, paste the serve secret, set an **absolute** host `cwd`,
+connect, and chat.
+
+### Warning: `--always-approve` / yolo
+
+Do **not** rely on host `--always-approve` as the only dogfood path. Prefer
+interactive permission prompts in the UI. Local yolo (`session/new` `_meta.yoloMode`
+or `x.ai/yolo_mode_changed`) is a development shortcut only.
+
+## Build
 
 ```bash
-# 1) Build the SPA into web/dist (package/tooling lands with the SPA PR):
-#    pnpm --dir web install && pnpm --dir web build
-
-# 2) Compile the binary with embed (requires web/dist/index.html at least):
-cargo build -p xai-grok-pager-bin --release --features web-ui
+cd web
+npm install
+npm run build
+# → web/dist/index.html + hashed assets
 ```
 
-Feature wiring:
+Serve the built assets from the agent process:
 
-| Crate | Feature |
-|-------|---------|
-| `xai-grok-shell` | `web-ui` embeds `web/dist` via `include_str!` |
-| `xai-grok-pager-bin` | `web-ui` → `xai-grok-shell/web-ui` |
+```bash
+export GROK_WEB_DIST="$PWD/web/dist"
+# cargo run -p xai-grok-pager-bin -- web --bind 127.0.0.1:2419
+```
 
-Without `web-ui`, crates.io / offline builds still get API + WS + the
-lightweight placeholder when `--ui` is set.
+CI embed path (feature `web-ui`): build this package first so
+`web/dist/index.html` exists, then `cargo build … --features web-ui`.
 
-## SPA fallback policy
+## Layout
 
-- Existing files under the static root are served as-is (hashed JS/CSS).
-- Unknown **non-reserved** paths return `index.html` with **200** (client router).
-- `/api/*` and `/ws` / `/ws/*` are **never** SPA-fallback targets.
+```text
+web/
+  src/
+    acp/
+      identity.ts      # grok-build-web constants
+      initialize.ts    # pure buildInitializeParams() (tested)
+      initialize.test.ts
+      types.ts         # locked hand-written ACP types
+      client.ts        # WebSocket JSON-RPC client
+    App.tsx            # connect form + chat scrollback
+    main.tsx
+  dist/                # vite build output (served by host)
+  package.json
+  vite.config.ts
+```
+
+## Auth to `/ws`
+
+- Browser: `ws(s)://host/ws?server-key=<secret>` (headers cannot be set).
+- Non-browser clients may use `Authorization: Bearer <secret>` instead.
+
+## MVP scope
+
+This PR: scaffold, ACP client, identity, connect + session/new + prompt +
+scrollback, minimal permission / folder-trust buttons.
+
+Out of scope (later PRs): full SessionUpdate mapping table, pair tickets,
+rich permission modals, session list REST, reconnect drain UX.
