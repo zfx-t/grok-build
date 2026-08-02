@@ -26,6 +26,7 @@ use axum::{
     routing::get,
 };
 use futures::{SinkExt, StreamExt};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -45,6 +46,11 @@ use crate::agent::mvp_agent::MvpAgent;
 
 use indexmap::IndexMap;
 
+/// Minimum serve secret length when binding loopback only (local dev).
+pub const MIN_SECRET_LEN_LOOPBACK: usize = 12;
+/// Minimum serve secret length when binding a non-loopback address.
+pub const MIN_SECRET_LEN_NON_LOOPBACK: usize = 32;
+
 /// Swappable destination for the relay task.
 ///
 /// Points at the current ACP connection's gateway sender. When no client is
@@ -63,6 +69,86 @@ pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     /// Secret token for client authentication (required)
     pub secret: String,
+    /// Explicit permission to bind a non-loopback address.
+    ///
+    /// Without this, non-loopback binds are refused at startup. Non-loopback
+    /// still requires a strong secret ([`MIN_SECRET_LEN_NON_LOOPBACK`]).
+    pub allow_non_loopback: bool,
+    /// Optional override for the minimum secret length policy.
+    ///
+    /// When `None`, defaults are: [`MIN_SECRET_LEN_LOOPBACK`] on loopback and
+    /// [`MIN_SECRET_LEN_NON_LOOPBACK`] on non-loopback.
+    pub min_secret_len: Option<usize>,
+}
+
+/// Policy failure when bind address / secret strength checks fail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BindSecretPolicyError {
+    #[error(
+        "refusing non-loopback bind {bind} without --allow-non-loopback \
+         (or GROK_AGENT_ALLOW_NON_LOOPBACK=1); prefer loopback + Tailscale/SSH tunnel"
+    )]
+    NonLoopbackNotAllowed { bind: SocketAddr },
+    #[error(
+        "secret too short for bind {bind}: need >= {min} characters, got {got} \
+         (set GROK_AGENT_SECRET / --secret; non-loopback requires a strong secret)"
+    )]
+    SecretTooShort {
+        bind: SocketAddr,
+        min: usize,
+        got: usize,
+    },
+}
+
+impl ServerConfig {
+    /// Effective minimum secret length for this bind (policy + optional override).
+    pub fn effective_min_secret_len(&self) -> usize {
+        if let Some(n) = self.min_secret_len {
+            return n;
+        }
+        if self.bind_addr.ip().is_loopback() {
+            MIN_SECRET_LEN_LOOPBACK
+        } else {
+            MIN_SECRET_LEN_NON_LOOPBACK
+        }
+    }
+
+    /// Validate non-loopback policy and secret strength before accepting connections.
+    ///
+    /// Call from CLI startup and from [`run_agent_server`] (defense in depth).
+    pub fn validate_bind_and_secret(&self) -> Result<(), BindSecretPolicyError> {
+        let non_loopback = !self.bind_addr.ip().is_loopback();
+        if non_loopback && !self.allow_non_loopback {
+            return Err(BindSecretPolicyError::NonLoopbackNotAllowed {
+                bind: self.bind_addr,
+            });
+        }
+        let min = self.effective_min_secret_len();
+        if self.secret.len() < min {
+            return Err(BindSecretPolicyError::SecretTooShort {
+                bind: self.bind_addr,
+                min,
+                got: self.secret.len(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Constant-time equality for UTF-8 secrets.
+///
+/// Length mismatches return `false` after a dummy compare so the success path
+/// for equal-length tokens is constant-time (via [`subtle::ConstantTimeEq`]).
+/// Length is not treated as secret for auto-generated fixed-length tokens.
+pub fn secrets_equal(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        // Dummy compare so a failed length check still exercises ct_eq work.
+        let _ = b.ct_eq(b);
+        return false;
+    }
+    bool::from(a.ct_eq(b))
 }
 
 /// Shared state for the WebSocket / HTTP server.
@@ -120,6 +206,9 @@ pub struct WsQueryParams {
 }
 
 /// Validate the bearer token from request headers or query parameters.
+///
+/// Uses constant-time compare ([`secrets_equal`]) so auth checks do not leak
+/// secret bytes via short-circuit equality.
 fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &str) -> bool {
     // Try Authorization header
     if let Some(token) = headers
@@ -127,12 +216,12 @@ fn validate_auth(headers: &HeaderMap, query: &WsQueryParams, expected_secret: &s
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     {
-        return token == expected_secret;
+        return secrets_equal(token, expected_secret);
     }
 
     // Fall back to query parameter for browser connections
     if let Some(ref key) = query.server_key {
-        return key == expected_secret;
+        return secrets_equal(key, expected_secret);
     }
 
     false
@@ -544,8 +633,10 @@ pub fn build_agent_router(config: &ServerConfig, agent_config: AgentConfig) -> R
 /// # Example
 /// ```ignore
 /// let server_config = ServerConfig {
-///     bind_addr: "0.0.0.0:9000".parse().unwrap(),
-///     secret: "my-secret-token".to_string(),
+///     bind_addr: "127.0.0.1:9000".parse().unwrap(),
+///     secret: "my-secret-token-at-least-12-chars".to_string(),
+///     allow_non_loopback: false,
+///     min_secret_len: None,
 /// };
 /// run_agent_server(server_config, agent_config).await?;
 /// ```
@@ -553,6 +644,9 @@ pub async fn run_agent_server(
     config: ServerConfig,
     agent_config: AgentConfig,
 ) -> anyhow::Result<()> {
+    // Enforce bind/secret policy before opening a socket (CLI also validates).
+    config.validate_bind_and_secret()?;
+
     // Bind before building the router so health/logs report the real listen addr
     // (port 0 → OS-assigned port).
     let listener = TcpListener::bind(config.bind_addr).await?;
@@ -560,13 +654,16 @@ pub async fn run_agent_server(
     let config = ServerConfig {
         bind_addr: listen_addr,
         secret: config.secret,
+        allow_non_loopback: config.allow_non_loopback,
+        min_secret_len: config.min_secret_len,
     };
     let app = build_agent_router(&config, agent_config);
 
     info!("Agent server listening on ws://{}/ws", listen_addr);
     info!("Health endpoint: http://{}/api/health", listen_addr);
+    // Do not log the serve secret or a full ?server-key= URL.
     info!(
-        "Clients should connect with: --remote ws://{}:{}/ws --secret <token>",
+        "Clients should connect with: --remote ws://{}:{}/ws and secret via env/flag",
         listen_addr.ip(),
         listen_addr.port()
     );
@@ -593,6 +690,8 @@ mod tests {
         ServerConfig {
             bind_addr,
             secret: secret.to_string(),
+            allow_non_loopback: false,
+            min_secret_len: None,
         }
     }
 
@@ -782,5 +881,107 @@ mod tests {
             wrong_bearer.is_err(),
             "wrong Bearer must be rejected, got {wrong_bearer:?}"
         );
+    }
+
+    #[test]
+    fn secrets_equal_accepts_match_rejects_mismatch() {
+        assert!(secrets_equal("abcdef012345", "abcdef012345"));
+        assert!(!secrets_equal("abcdef012345", "abcdef012346"));
+        assert!(!secrets_equal("short", "longer-secret"));
+        assert!(!secrets_equal("longer-secret", "short"));
+        assert!(!secrets_equal("", "x"));
+        assert!(secrets_equal("", ""));
+    }
+
+    #[test]
+    fn validate_bind_rejects_non_loopback_without_allow() {
+        let cfg = ServerConfig {
+            bind_addr: "0.0.0.0:2419".parse().unwrap(),
+            secret: "a".repeat(MIN_SECRET_LEN_NON_LOOPBACK),
+            allow_non_loopback: false,
+            min_secret_len: None,
+        };
+        assert!(matches!(
+            cfg.validate_bind_and_secret(),
+            Err(BindSecretPolicyError::NonLoopbackNotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_bind_allows_non_loopback_with_flag_and_strong_secret() {
+        let cfg = ServerConfig {
+            bind_addr: "0.0.0.0:2419".parse().unwrap(),
+            secret: "a".repeat(MIN_SECRET_LEN_NON_LOOPBACK),
+            allow_non_loopback: true,
+            min_secret_len: None,
+        };
+        assert!(cfg.validate_bind_and_secret().is_ok());
+    }
+
+    #[test]
+    fn validate_bind_rejects_weak_secret_on_non_loopback() {
+        let cfg = ServerConfig {
+            bind_addr: "0.0.0.0:2419".parse().unwrap(),
+            secret: "a".repeat(MIN_SECRET_LEN_LOOPBACK), // 12 < 32
+            allow_non_loopback: true,
+            min_secret_len: None,
+        };
+        match cfg.validate_bind_and_secret() {
+            Err(BindSecretPolicyError::SecretTooShort { min, got, .. }) => {
+                assert_eq!(min, MIN_SECRET_LEN_NON_LOOPBACK);
+                assert_eq!(got, MIN_SECRET_LEN_LOOPBACK);
+            }
+            other => panic!("expected SecretTooShort, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_bind_accepts_loopback_with_dev_secret() {
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:2419".parse().unwrap(),
+            secret: "a".repeat(MIN_SECRET_LEN_LOOPBACK),
+            allow_non_loopback: false,
+            min_secret_len: None,
+        };
+        assert!(cfg.validate_bind_and_secret().is_ok());
+    }
+
+    #[test]
+    fn validate_bind_rejects_short_secret_on_loopback() {
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:2419".parse().unwrap(),
+            secret: "tooshort".to_string(),
+            allow_non_loopback: false,
+            min_secret_len: None,
+        };
+        assert!(matches!(
+            cfg.validate_bind_and_secret(),
+            Err(BindSecretPolicyError::SecretTooShort { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_bind_honors_min_secret_len_override() {
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:2419".parse().unwrap(),
+            secret: "abcdefghijkl".to_string(), // 12 chars
+            allow_non_loopback: false,
+            min_secret_len: Some(20),
+        };
+        assert!(matches!(
+            cfg.validate_bind_and_secret(),
+            Err(BindSecretPolicyError::SecretTooShort { min: 20, .. })
+        ));
+    }
+
+    #[test]
+    fn ipv6_loopback_is_treated_as_loopback() {
+        let cfg = ServerConfig {
+            bind_addr: "[::1]:2419".parse().unwrap(),
+            secret: "a".repeat(MIN_SECRET_LEN_LOOPBACK),
+            allow_non_loopback: false,
+            min_secret_len: None,
+        };
+        assert!(cfg.validate_bind_and_secret().is_ok());
     }
 }

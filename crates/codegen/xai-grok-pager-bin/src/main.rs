@@ -87,18 +87,43 @@ fn resolve_agent_profile_path(path: &std::path::Path) -> std::path::PathBuf {
         }
     }
 }
+/// Redact a serve secret for startup banners (never print the full token by default).
+fn redact_secret_hint(secret: &str) -> String {
+    let len = secret.len();
+    if len <= 4 {
+        return "****".to_string();
+    }
+    // Show length + tiny prefix/suffix so operators can confirm which secret is loaded
+    // without dumping the full token into shell history / screen shares.
+    let prefix: String = secret.chars().take(2).collect();
+    let suffix: String = secret.chars().rev().take(2).collect::<String>().chars().rev().collect();
+    format!("{prefix}…{suffix} ({len} chars)")
+}
+
 /// Print startup information for the serve command.
-fn print_serve_startup_info(bind_addr: SocketAddr, secret: &str) {
+///
+/// By default the master secret and full `?server-key=` URL are **not** printed.
+/// Pass `show_secret = true` (`--show-secret`) to print them once on a trusted tty.
+fn print_serve_startup_info(bind_addr: SocketAddr, secret: &str, show_secret: bool) {
     eprintln!();
     eprintln!("   Grok agent server starting...");
     eprintln!();
     eprintln!("   Address:  {}:{}", bind_addr.ip(), bind_addr.port());
-    eprintln!("   Secret:   {}", secret);
-    eprintln!();
-    eprintln!(
-        "   WebSocket URL: ws://{}/ws?server-key={}",
-        bind_addr, secret
-    );
+    if show_secret {
+        eprintln!("   Secret:   {secret}");
+        eprintln!();
+        eprintln!(
+            "   WebSocket URL: ws://{bind_addr}/ws?server-key={secret}"
+        );
+    } else {
+        eprintln!("   Secret:   {} (redacted)", redact_secret_hint(secret));
+        eprintln!("   WebSocket: ws://{bind_addr}/ws");
+        eprintln!("             auth: Authorization: Bearer <secret>");
+        eprintln!("                   or ?server-key=<secret>");
+        eprintln!();
+        eprintln!("   Pass secret via GROK_AGENT_SECRET or --secret.");
+        eprintln!("   Re-run with --show-secret to print the full token once.");
+    }
     eprintln!();
 }
 /// Entrypoint tag for `grok -p`; keys the quiet stderr default in `init_tracing_simple`.
@@ -1385,8 +1410,15 @@ async fn run_agent_command(
             let server_config = xai_grok_shell::agent::ServerConfig {
                 bind_addr: a.bind,
                 secret: secret.clone(),
+                allow_non_loopback: a.allow_non_loopback,
+                min_secret_len: a.min_secret_len,
             };
-            print_serve_startup_info(a.bind, &secret);
+            // Fail fast with a clear policy error before binding / printing banners.
+            if let Err(e) = server_config.validate_bind_and_secret() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            print_serve_startup_info(a.bind, &secret, a.show_secret);
             xai_grok_shell::agent::run_agent_server(server_config, agent_config).await
         }
         Some(AgentCmd::Leader(a)) => {

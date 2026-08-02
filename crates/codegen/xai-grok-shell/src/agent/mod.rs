@@ -27,7 +27,10 @@ pub(crate) mod update_chunk_merge;
 
 pub use mvp_agent::MvpAgent;
 pub use relay::{RelayConfig, RelayHandle, spawn_relay_connection};
-pub use server::{HealthResponse, ServerConfig, build_agent_router, run_agent_server};
+pub use server::{
+    BindSecretPolicyError, HealthResponse, MIN_SECRET_LEN_LOOPBACK, MIN_SECRET_LEN_NON_LOOPBACK,
+    ServerConfig, build_agent_router, run_agent_server, secrets_equal,
+};
 
 #[cfg(test)]
 mod storage_client_tests;

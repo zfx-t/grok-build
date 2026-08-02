@@ -13988,6 +13988,7 @@ dependencies = [
  "similar",
  "siphasher",
  "strum 0.27.2",
+ "subtle",
  "tar",
  "tdigests",
  "tempfile",

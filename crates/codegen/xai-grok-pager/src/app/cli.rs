@@ -355,6 +355,25 @@ pub struct ServeArgs {
     /// Secret token for client authentication (auto-generated if not provided)
     #[arg(long, env = "GROK_AGENT_SECRET")]
     pub secret: Option<String>,
+    /// Allow binding a non-loopback address (still requires a strong secret).
+    ///
+    /// Prefer loopback + Tailscale/SSH/Cloudflare tunnel. Without this flag,
+    /// non-loopback binds hard-fail at startup.
+    #[arg(
+        long = "allow-non-loopback",
+        alias = "allow-bind-non-loopback",
+        env = "GROK_AGENT_ALLOW_NON_LOOPBACK"
+    )]
+    pub allow_non_loopback: bool,
+    /// Override minimum secret length (default: 12 loopback / 32 non-loopback).
+    #[arg(long = "min-secret-len", env = "GROK_AGENT_MIN_SECRET_LEN")]
+    pub min_secret_len: Option<usize>,
+    /// Print the full master secret and `?server-key=` WebSocket URL once.
+    ///
+    /// Default startup banner redacts the secret; pass this only on a trusted
+    /// terminal when you need the raw token for a client.
+    #[arg(long = "show-secret")]
+    pub show_secret: bool,
     /// Remote agent URL for proxy mode
     #[arg(long)]
     pub remote: Option<String>,
@@ -364,10 +383,18 @@ pub struct ServeArgs {
 }
 impl ServeArgs {
     /// Get the secret, generating a random one if not provided.
+    ///
+    /// Auto-generated length follows bind policy: 12 chars on loopback (local
+    /// dev), 32 chars on non-loopback (after `--allow-non-loopback`).
     pub fn get_secret(&self) -> String {
-        self.secret
-            .clone()
-            .unwrap_or_else(|| generate_random_key(12))
+        self.secret.clone().unwrap_or_else(|| {
+            let len = if self.bind.ip().is_loopback() {
+                12
+            } else {
+                32
+            };
+            generate_random_key(len)
+        })
     }
 }
 /// Generate a random alphanumeric key of the given length.
