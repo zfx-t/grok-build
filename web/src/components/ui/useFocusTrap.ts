@@ -20,11 +20,12 @@ function getFocusable(container: HTMLElement): HTMLElement[] {
 }
 
 /**
- * Basic focus trap for drawers/sheets (no external deps).
- * - On open: remember previously focused; focus autofocus / first tabbable
+ * Basic focus trap for drawers/sheets (no external deps) — PR-UI-6 / VG7.
+ * - On open: remember previously focused; focus [data-autofocus] / first tabbable
  * - Tab / Shift+Tab cycle within container
  * - On close: restore previous focus
- * Esc is left to the caller (Settings closes; Permission ignores).
+ * Esc is left to the App escape matrix (permission first / does not dismiss;
+ * Settings / Changes drawer / rail drawer close in that order).
  */
 export function useFocusTrap(
   active: boolean,

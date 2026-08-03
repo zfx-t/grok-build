@@ -5,7 +5,7 @@
  * Not Inspector — no tool JSON / WS debug dumps.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildUnifiedDiffLines,
   formatFilePatch,
@@ -15,6 +15,7 @@ import {
   type FileChange,
   type SessionChangesMap,
 } from "../acp/sessionUpdate";
+import { useFocusTrap } from "./ui/useFocusTrap";
 
 /** Initial lines shown in the viewer before “Show more”. */
 const DIFF_VIEW_INITIAL = 400;
@@ -24,6 +25,13 @@ export interface ChangesPanelProps {
   changes: SessionChangesMap;
   open: boolean;
   onClose: () => void;
+  /**
+   * When true (mobile/tablet drawer owns focus), run Tab focus trap.
+   * Desktop fixed column leaves focus free. Esc is handled by App.
+   */
+  focusTrap?: boolean;
+  /** Background inert while another overlay owns the page. */
+  inert?: boolean;
   /**
    * Deep-link path from “open in Changes” / App.openChanges.
    * When set (and present in the map), that file is selected.
@@ -77,9 +85,14 @@ export function ChangesPanel({
   changes,
   open,
   onClose,
+  focusTrap = false,
+  inert = false,
   focusPath,
   onFocusPathConsumed,
 }: ChangesPanelProps) {
+  const panelRef = useRef<HTMLElement | null>(null);
+  useFocusTrap(focusTrap, panelRef);
+
   const summary = useMemo(() => summarizeSessionChanges(changes), [changes]);
   const files = useMemo(() => listSessionChanges(changes), [changes]);
 
@@ -154,10 +167,14 @@ export function ChangesPanel({
 
   return (
     <aside
+      ref={panelRef}
       className="changes-panel"
       data-open={open ? "true" : "false"}
       aria-label="Changes"
       aria-hidden={!open}
+      aria-modal={focusTrap ? true : undefined}
+      role={focusTrap ? "dialog" : undefined}
+      {...(inert ? { inert: true } : {})}
     >
       <div className="changes-panel__header">
         <h2>Changes</h2>
@@ -165,6 +182,7 @@ export function ChangesPanel({
           type="button"
           className="icon-btn"
           aria-label="Collapse changes"
+          data-autofocus={focusTrap ? true : undefined}
           onClick={onClose}
         >
           <span aria-hidden="true">×</span>

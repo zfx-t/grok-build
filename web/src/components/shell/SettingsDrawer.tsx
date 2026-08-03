@@ -1,9 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { CLIENT_IDENTIFIER } from "../../acp/identity";
 import { useFocusTrap } from "../ui/useFocusTrap";
 
 export type SettingsDrawerProps = {
   open: boolean;
+  /**
+   * When false, drawer may still render but does not own the Tab trap
+   * (e.g. permission sheet is topmost). Esc is owned by App escape matrix.
+   */
+  focusTrap?: boolean;
   onOpenChange: (open: boolean) => void;
   paired: boolean;
   wsUrl: string;
@@ -20,10 +25,12 @@ export type SettingsDrawerProps = {
 
 /**
  * Right-side settings drawer: Unpair, advanced wsUrl / master secret, about.
- * Esc + backdrop close; basic focus trap. No ACP client access.
+ * Backdrop closes; Tab focus trap when `focusTrap`. Esc is handled by App
+ * (permission-first matrix). No ACP client access.
  */
 export function SettingsDrawer({
   open,
+  focusTrap = true,
   onOpenChange,
   paired,
   wsUrl,
@@ -37,20 +44,7 @@ export function SettingsDrawer({
   pairing,
 }: SettingsDrawerProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(open, panelRef);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onOpenChange(false);
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [open, onOpenChange]);
+  useFocusTrap(open && focusTrap, panelRef);
 
   if (!open) return null;
 

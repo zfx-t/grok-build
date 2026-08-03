@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import {
   sessionActivityAtOf,
   sessionCwdOf,
@@ -7,6 +8,7 @@ import {
   type SessionListSource,
   type SessionSummary,
 } from "../../acp/sessionList";
+import { useFocusTrap } from "../ui/useFocusTrap";
 
 export type SessionRailProps = {
   sessions: SessionSummary[];
@@ -27,6 +29,13 @@ export type SessionRailProps = {
   /** Compact pair fields when not yet paired. */
   serverKey: string;
   open: boolean;
+  /**
+   * When true (mobile/tablet drawer owns focus), run Tab focus trap.
+   * Desktop fixed column leaves focus free. Esc is handled by App.
+   */
+  focusTrap?: boolean;
+  /** Background inert while another overlay owns the page. */
+  inert?: boolean;
   onOpenChange: (open: boolean) => void;
   onCwdChange: (cwd: string) => void;
   onServerKeyChange: (key: string) => void;
@@ -77,6 +86,8 @@ export function SessionRail({
   pairing,
   serverKey,
   open,
+  focusTrap = false,
+  inert = false,
   onOpenChange,
   onCwdChange,
   onServerKeyChange,
@@ -89,11 +100,18 @@ export function SessionRail({
   onDisconnect,
   onPair,
 }: SessionRailProps) {
+  const railRef = useRef<HTMLElement | null>(null);
+  useFocusTrap(focusTrap, railRef);
+
   return (
     <aside
+      ref={railRef}
       className="session-rail"
       data-open={open ? "true" : "false"}
       aria-label="Sessions"
+      aria-modal={focusTrap ? true : undefined}
+      role={focusTrap ? "dialog" : undefined}
+      {...(inert ? { inert: true } : {})}
     >
       {/* Progressive pair: compact strip only when not paired. */}
       {!paired ? (

@@ -44,6 +44,7 @@ import type {
   RequestPermissionParams,
   SessionNotificationParams,
 } from "./acp/types";
+import { ChangesPanel } from "./components/ChangesPanel";
 import { Composer } from "./components/shell/Composer";
 import { visualConnection } from "./components/shell/connectionVisual";
 import { ErrorBanner } from "./components/shell/ErrorBanner";
@@ -52,6 +53,12 @@ import { SessionRail } from "./components/shell/SessionRail";
 import { SettingsDrawer } from "./components/shell/SettingsDrawer";
 import { StatusBar } from "./components/shell/StatusBar";
 import { Transcript } from "./components/Transcript";
+import {
+  topEscapeLayer,
+  topFocusTrapLayer,
+} from "./components/ui/escapeLayer";
+import { useFocusTrap } from "./components/ui/useFocusTrap";
+import { useOverlayMode } from "./components/ui/useOverlayMode";
 import { loadUiPrefs, saveUiPrefs } from "./uiPrefs";
 import "./App.css";
 
@@ -185,12 +192,14 @@ export default function App() {
   const [changesOpen, setChangesOpen] = useState(
     () => uiPrefs.changesOpen ?? preferDesktopChangesOpen(),
   );
+  /** Deep-link path for ChangesPanel (from "open in Changes" on edit tools). */
+  const [changesFocusPath, setChangesFocusPath] = useState<string | null>(null);
   /** Ephemeral — not persisted (permission mutual exclusion). */
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   /**
    * P0 session-scoped file changes from tool content `type:diff`
-   * (Map<path, FileChange>). Feeds ChangesPanel in PR-UI-4c.
+   * (Map<path, FileChange>). Feeds ChangesPanel (PR-UI-4c).
    */
   const [sessionChanges, setSessionChanges] =
     useState<SessionChangesMap>(emptySessionChanges);
@@ -199,6 +208,8 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   /** visualViewport target — outermost app shell root. */
   const appRef = useRef<HTMLDivElement | null>(null);
+  /** Permission / trust bottom sheet — focus trap root. */
+  const permissionSheetRef = useRef<HTMLDivElement | null>(null);
   const streamCursorRef = useRef<StreamCursor>(createStreamCursor());
   /** Suppress auto-reconnect after explicit Disconnect. */
   const intentionalDisconnectRef = useRef(false);
@@ -294,6 +305,9 @@ export default function App() {
       clientRef.current?.disconnect();
     };
   }, []);
+
+  /** Mobile/tablet: SessionRail + Changes use fixed drawers. */
+  const overlayMode = useOverlayMode();
 
   const wireClient = useCallback(
     (client: AcpClient) => {
@@ -861,43 +875,120 @@ export default function App() {
     setPromptQueue((q) => q.slice(1));
   };
 
-  const connected = state === "ready" || state === "initialized" || state === "open";
-  const canChat = Boolean(sessionId) && state === "ready";
-  const activePrompt = promptQueue[0] ?? null;
-  const queueDepth = promptQueue.length;
-  const paired = Boolean(ticket?.trim());
-  const hasAuth = paired || Boolean(serverKey.trim());
-  const visual = visualConnection(state, reconnecting);
-  const settingsAllowed = promptQueue.length === 0;
-
-  const setChangesOpenPersist = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
-    setChangesOpen((prev) => {
-      const value = typeof next === "function" ? next(prev) : next;
-      saveUiPrefs({ changesOpen: value });
-      return value;
-    });
-  }, []);
+  const setChangesOpenPersist = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setChangesOpen((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        saveUiPrefs({ changesOpen: value });
+        return value;
+      });
+    },
+    [],
+  );
 
   const handleWsUrlChange = useCallback((v: string) => {
     setWsUrl(v);
     savePrefs(cwdRef.current, v);
   }, []);
 
-  const changesSummary = useMemo(() => {
-    let added = 0;
-    let removed = 0;
-    for (const c of sessionChanges.values()) {
-      added += c.added;
-      removed += c.removed;
-    }
-    return { files: sessionChanges.size, added, removed };
-  }, [sessionChanges]);
-
   const handleOpenChanges = useCallback((path?: string) => {
     setChangesOpen(true);
-    // Path selection is owned by ChangesPanel (PR-UI-4c); keep for deep-link later.
-    void path;
+    saveUiPrefs({ changesOpen: true });
+    if (path) setChangesFocusPath(path);
   }, []);
+
+  const handleChangesFocusConsumed = useCallback(() => {
+    setChangesFocusPath(null);
+  }, []);
+
+  const connected = state === "ready" || state === "initialized" || state === "open";
+  const canChat = Boolean(sessionId) && state === "ready";
+  const activePrompt = promptQueue[0] ?? null;
+  const queueDepth = promptQueue.length;
+  const permissionOpen = activePrompt !== null;
+  const paired = Boolean(ticket?.trim());
+  const hasAuth = paired || Boolean(serverKey.trim());
+  const visual = visualConnection(state, reconnecting);
+  const settingsAllowed = promptQueue.length === 0;
+
+  const escapeState = useMemo(
+    () => ({
+      permissionOpen,
+      settingsOpen,
+      changesDrawerOpen: changesOpen && overlayMode,
+      railDrawerOpen: railOpen && overlayMode,
+    }),
+    [permissionOpen, settingsOpen, changesOpen, railOpen, overlayMode],
+  );
+  const focusTrapLayer = topFocusTrapLayer(escapeState);
+
+  /** Permission / Settings: whole `.app-body` inert. Drawer: sibling columns only. */
+  const bodyInert = permissionOpen || settingsOpen;
+  const mainInert =
+    bodyInert ||
+    (overlayMode && railOpen) ||
+    (overlayMode && changesOpen);
+  const railInert =
+    bodyInert ||
+    (overlayMode && changesOpen && focusTrapLayer === "changes");
+  const changesInert =
+    bodyInert || (overlayMode && railOpen && focusTrapLayer === "rail");
+
+  useFocusTrap(focusTrapLayer === "permission", permissionSheetRef);
+
+  /**
+   * Escape matrix (capture): permission first (swallows, does not close) →
+   * settings → changes drawer → rail drawer.
+   */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const layer = topEscapeLayer({
+        permissionOpen: promptQueue.length > 0,
+        settingsOpen,
+        changesDrawerOpen: changesOpen && overlayMode,
+        railDrawerOpen: railOpen && overlayMode,
+      });
+      if (!layer) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (layer === "permission") return;
+      if (layer === "settings") {
+        setSettingsOpen(false);
+        return;
+      }
+      if (layer === "changes") {
+        setChangesOpenPersist(false);
+        return;
+      }
+      if (layer === "rail") {
+        setRailOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [
+    promptQueue.length,
+    settingsOpen,
+    changesOpen,
+    railOpen,
+    overlayMode,
+    setChangesOpenPersist,
+  ]);
+
+  /** Soft lock document scroll while a modal/drawer overlay is open. */
+  useEffect(() => {
+    const lock =
+      permissionOpen ||
+      settingsOpen ||
+      (overlayMode && (railOpen || changesOpen));
+    if (!lock) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [permissionOpen, settingsOpen, overlayMode, railOpen, changesOpen]);
 
   /** Empty-state CTAs for MainColumn → Transcript.emptySlot (KD-UI-13). */
   let transcriptEmptySlot: ReactNode;
@@ -971,6 +1062,10 @@ export default function App() {
     );
   }
 
+  /** React 19 supports boolean `inert`; cast keeps older @types happy. */
+  const inertProp = (on: boolean): { inert?: boolean } =>
+    on ? { inert: true } : {};
+
   return (
     <div
       className="app-shell"
@@ -982,6 +1077,8 @@ export default function App() {
       data-changes={changesOpen ? "on" : "off"}
       data-rail-open={railOpen ? "true" : "false"}
       data-settings={settingsOpen ? "open" : "closed"}
+      data-permission={permissionOpen ? "open" : "closed"}
+      data-overlay={overlayMode ? "true" : "false"}
     >
       <StatusBar
         state={state}
@@ -1008,13 +1105,22 @@ export default function App() {
         reconnectDelayMs={reconnectDelayMs}
       />
 
-      <div className="app-body">
-        {railOpen ? (
+      <div className="app-body" {...inertProp(bodyInert)}>
+        {railOpen && overlayMode ? (
           <button
             type="button"
             className="rail-backdrop"
             aria-label="Close sessions"
             onClick={() => setRailOpen(false)}
+          />
+        ) : null}
+
+        {changesOpen && overlayMode ? (
+          <button
+            type="button"
+            className="changes-backdrop"
+            aria-label="Close changes"
+            onClick={() => setChangesOpenPersist(false)}
           />
         ) : null}
 
@@ -1036,6 +1142,8 @@ export default function App() {
           pairing={pairing}
           serverKey={serverKey}
           open={railOpen}
+          focusTrap={focusTrapLayer === "rail"}
+          inert={!bodyInert && railInert}
           onOpenChange={setRailOpen}
           onCwdChange={setCwd}
           onServerKeyChange={setServerKey}
@@ -1052,7 +1160,11 @@ export default function App() {
         />
 
         {/* Main chat column */}
-        <main className="main-column" aria-label="Chat">
+        <main
+          className="main-column"
+          aria-label="Chat"
+          {...inertProp(!bodyInert && mainInert)}
+        >
           <div className="main-column__scroll messages">
             <Transcript
               items={messages}
@@ -1076,70 +1188,20 @@ export default function App() {
           />
         </main>
 
-        {/* Changes panel shell — full file list + diff is PR-UI-4c */}
-        <aside
-          className="changes-panel"
-          data-open={changesOpen ? "true" : "false"}
-          aria-label="Changes"
-          aria-hidden={!changesOpen}
-        >
-          <div className="changes-panel__header">
-            <h2>Changes</h2>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Collapse changes"
-              onClick={() => setChangesOpenPersist(false)}
-            >
-              <span aria-hidden="true">×</span>
-            </button>
-          </div>
-          <div className="changes-panel__body">
-            {changesSummary.files === 0 ? (
-              <div className="changes-panel__empty">
-                <p className="changes-panel__empty-title">No file changes yet</p>
-                <p className="muted">
-                  File edits from this session will appear here.
-                </p>
-              </div>
-            ) : (
-              <div className="changes-panel__summary">
-                <p className="changes-panel__summary-line">
-                  <span className="diff-add">+{changesSummary.added}</span>{" "}
-                  <span className="diff-del">−{changesSummary.removed}</span>
-                  <span className="muted">
-                    {" "}
-                    · {changesSummary.files} file
-                    {changesSummary.files === 1 ? "" : "s"}
-                  </span>
-                </p>
-                <ul className="changes-panel__file-list">
-                  {[...sessionChanges.values()].map((c) => (
-                    <li key={c.path} className="changes-panel__file-row">
-                      <span className="changes-badge" data-status={c.status}>
-                        {c.status}
-                      </span>
-                      <span className="mono changes-path" title={c.path}>
-                        {c.path}
-                      </span>
-                      <span className="changes-stats">
-                        <span className="diff-add">+{c.added}</span>{" "}
-                        <span className="diff-del">−{c.removed}</span>
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                <p className="muted changes-panel__hint">
-                  Full diff viewer ships in ChangesPanel (next).
-                </p>
-              </div>
-            )}
-          </div>
-        </aside>
+        <ChangesPanel
+          changes={sessionChanges}
+          open={changesOpen}
+          onClose={() => setChangesOpenPersist(false)}
+          focusTrap={focusTrapLayer === "changes"}
+          inert={!bodyInert && changesInert}
+          focusPath={changesFocusPath}
+          onFocusPathConsumed={handleChangesFocusConsumed}
+        />
       </div>
 
       <SettingsDrawer
         open={settingsOpen}
+        focusTrap={focusTrapLayer === "settings"}
         onOpenChange={setSettingsOpen}
         paired={paired}
         wsUrl={wsUrl}
@@ -1156,6 +1218,7 @@ export default function App() {
       {activePrompt ? (
         <div className="sheet-backdrop" role="presentation">
           <div
+            ref={permissionSheetRef}
             className="sheet"
             role="dialog"
             aria-modal="true"
@@ -1186,13 +1249,14 @@ export default function App() {
                       Host sent no options — cannot decide.
                     </p>
                   ) : (
-                    activePrompt.options.map((opt) => (
+                    activePrompt.options.map((opt, idx) => (
                       <button
                         key={opt.optionId}
                         type="button"
                         className={optionButtonClass(opt.kind)}
                         data-option-id={opt.optionId}
                         data-option-kind={opt.kind}
+                        data-autofocus={idx === 0 ? true : undefined}
                         onClick={() => resolvePermission(opt.optionId)}
                       >
                         {optionLabel(opt)}
@@ -1240,6 +1304,7 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-primary"
+                    data-autofocus
                     onClick={() => resolveTrust("trust")}
                   >
                     Trust

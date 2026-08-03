@@ -130,7 +130,10 @@ P0 aggregation (presentation only — **wire protocol unchanged**):
    (`path`, `oldText?`, `newText` camelCase).
 2. Compute line stats (`+n` / `−m`) and attach to the tool card as `diffs`.
 3. App merges into `sessionChanges: Map<path, FileChange>` (last write wins).
-4. Edit tools may show an **open in Changes** link; full viewer is PR-UI-4c.
+4. Edit tools may show an **open in Changes** link; `ChangesPanel` selects the path.
+5. **ChangesPanel** (PR-UI-4c / KD-UI-28): summary strip (`+total −total · N files`),
+   clickable file list (`M/A/D` + path + stats), unified mono diff viewer (green/red),
+   empty state, **Copy patch** / **Copy all**. Not Inspector — no tool JSON dump.
 
 ## Transcript presentation props (KD-UI-13)
 
@@ -165,22 +168,13 @@ Helpers + unit tests: `src/components/shell/connectionVisual.ts`.
 | Render (cards + window) | `src/components/Transcript.tsx` |
 | StatusBar / Composer / banners | `src/components/shell/*` |
 | Wire into SPA + `sessionChanges` | `src/App.tsx` |
-
-## Slash palette (PR-UI-5b)
-
-| Item | Behavior |
-|------|----------|
-| Trigger | Composer value matches `/^\/[\w-]*$/` (single slash token) |
-| Catalog | **P0 stub** in `src/components/shell/slashCommands.ts` (`/help` `/review` `/design` `/execute-plan` …) |
-| Filter | Case-insensitive prefix on command `name` |
-| Keys | ↑↓ move · Enter/Tab insert `/name ` · Esc dismiss |
-| a11y | Combobox textarea + `listbox` / `option` + `aria-activedescendant` |
-| Insert only | Browser **does not** execute skills — host agent handles `/skill` in the prompt |
-| Phase 2 | Live catalog from `available_commands_update` (not yet wired) |
+| ChangesPanel UI | `src/components/ChangesPanel.tsx` |
+| Unified patch helpers | `formatFilePatch` / `formatSessionPatch` in `sessionUpdate.ts` |
 
 ## Out of scope (later PRs)
 
 - Full markdown / syntax highlight parity with TUI
-- Live slash catalog from `available_commands_update` (consume host list)
+- Slash command palette (consumes `available_commands_update`) — PR-UI-5b
 - Shared TS codegen from ACP crate
 - True virtualization (`@tanstack/virtual`) if windowing proves insufficient
+- Host `git status` / `git diff` API (P1)
