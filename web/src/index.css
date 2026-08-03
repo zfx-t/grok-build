@@ -144,8 +144,7 @@
   /* Desktop ≥1280: SessionRail ~200px | main 1fr | Changes 340–400px */
   --rail-width: 200px;
   --changes-width: 360px;
-  /* Legacy alias — Changes replaced Inspector (v0.4 KD-UI-28) */
-  --inspector-width: var(--changes-width);
+  /* No --inspector-width: right column is Changes only (KD-UI-28 / KD-UI-23′) */
   --composer-min-h: 44px;
 
   /* ── Touch — always px; never derive from rem at root 14px ─────────────── */

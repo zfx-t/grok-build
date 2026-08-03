@@ -1,11 +1,19 @@
 /**
- * Git-like session Changes panel (KD-UI-28 / PR-UI-4c).
+ * Git-like session Changes panel (KD-UI-28 / PR-UI-4c + PR-UI-7 polish).
  *
  * Right column: summary strip · file list · unified diff viewer · Copy patch.
  * Not Inspector — no tool JSON / WS debug dumps.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import {
   buildUnifiedDiffLines,
   formatFilePatch,
@@ -15,6 +23,11 @@ import {
   type FileChange,
   type SessionChangesMap,
 } from "../acp/sessionUpdate";
+import {
+  displayChangePath,
+  displayChangeStatus,
+  nextListIndex,
+} from "./changesListNav";
 import { useFocusTrap } from "./ui/useFocusTrap";
 
 /** Initial lines shown in the viewer before “Show more”. */
@@ -41,16 +54,15 @@ export interface ChangesPanelProps {
   onFocusPathConsumed?: () => void;
 }
 
-function shortPath(path: string): string {
-  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
-  if (parts.length <= 2) return path;
-  return `…/${parts.slice(-2).join("/")}`;
-}
-
 function lineKind(line: string): "add" | "del" | "ctx" | "meta" {
   if (line.startsWith("+")) return "add";
   if (line.startsWith("-")) return "del";
-  if (line.startsWith("…") || line.startsWith("@@") || line.startsWith("---") || line.startsWith("+++")) {
+  if (
+    line.startsWith("…") ||
+    line.startsWith("@@") ||
+    line.startsWith("---") ||
+    line.startsWith("+++")
+  ) {
     return "meta";
   }
   return "ctx";
@@ -81,6 +93,15 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+function optionId(listId: string, path: string): string {
+  // path may contain chars invalid in HTML ids — hash lightly
+  let h = 0;
+  for (let i = 0; i < path.length; i++) {
+    h = (h * 31 + path.charCodeAt(i)) | 0;
+  }
+  return `${listId}-opt-${(h >>> 0).toString(36)}`;
+}
+
 export function ChangesPanel({
   changes,
   open,
@@ -91,7 +112,10 @@ export function ChangesPanel({
   onFocusPathConsumed,
 }: ChangesPanelProps) {
   const panelRef = useRef<HTMLElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
   useFocusTrap(focusTrap, panelRef);
+
+  const listId = useId();
 
   const summary = useMemo(() => summarizeSessionChanges(changes), [changes]);
   const files = useMemo(() => listSessionChanges(changes), [changes]);
@@ -125,6 +149,11 @@ export function ChangesPanel({
     ? (changes.get(selectedPath) ?? null)
     : null;
 
+  const selectedIndex = useMemo(() => {
+    if (!selectedPath) return -1;
+    return files.findIndex((f) => f.path === selectedPath);
+  }, [files, selectedPath]);
+
   const fullDiffLines = useMemo(() => {
     if (!selected) return [];
     // Prefer full rebuild from old/new; fall back to stored preview lines.
@@ -146,6 +175,28 @@ export function ChangesPanel({
     setCopyHint(null);
   }, []);
 
+  const focusOption = useCallback(
+    (path: string) => {
+      const el = document.getElementById(optionId(listId, path));
+      el?.focus();
+    },
+    [listId],
+  );
+
+  const handleListKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (files.length === 0) return;
+      const next = nextListIndex(selectedIndex, e.key, files.length);
+      if (next == null) return;
+      e.preventDefault();
+      const path = files[next].path;
+      selectFile(path);
+      // Defer focus so the option with tabIndex=0 is mounted.
+      requestAnimationFrame(() => focusOption(path));
+    },
+    [files, selectedIndex, selectFile, focusOption],
+  );
+
   const flashCopy = useCallback((label: string) => {
     setCopyHint(label);
     window.setTimeout(() => setCopyHint(null), 1600);
@@ -164,6 +215,11 @@ export function ChangesPanel({
     const ok = await copyText(text);
     flashCopy(ok ? "Copied all patches" : "Copy failed");
   }, [files, flashCopy]);
+
+  const activeDescendant =
+    selectedPath && files.length > 0
+      ? optionId(listId, selectedPath)
+      : undefined;
 
   return (
     <aside
@@ -191,13 +247,14 @@ export function ChangesPanel({
 
       <div className="changes-panel__body">
         {summary.files === 0 ? (
-          <div className="changes-panel__empty">
-            <p className="changes-panel__empty-title">
-              No file changes in this session yet
+          <div className="changes-panel__empty" role="status">
+            <p className="changes-panel__empty-title">No file changes yet</p>
+            <p className="muted changes-panel__empty-body">
+              When the agent edits files, a session-scoped git-like summary
+              appears here — status, path, and unified diff.
             </p>
-            <p className="muted">
-              Edits from agent tools (diff / write / delete) aggregate here —
-              like a session-scoped git status.
+            <p className="muted changes-panel__empty-hint">
+              Not a debug inspector: no tool JSON or connection dumps.
             </p>
           </div>
         ) : (
@@ -239,26 +296,40 @@ export function ChangesPanel({
               </div>
             </div>
 
-            <div className="changes-panel__files-label muted">Files</div>
-            <ul className="changes-panel__file-list" role="listbox" aria-label="Changed files">
+            <div className="changes-panel__files-label muted" id={`${listId}-label`}>
+              Files
+            </div>
+            <ul
+              ref={listRef}
+              id={listId}
+              className="changes-panel__file-list"
+              role="listbox"
+              aria-labelledby={`${listId}-label`}
+              aria-activedescendant={activeDescendant}
+              tabIndex={-1}
+              onKeyDown={handleListKeyDown}
+            >
               {files.map((c) => {
                 const active = c.path === selectedPath;
+                const status = displayChangeStatus(c.status);
+                const label = displayChangePath(c.path);
                 return (
-                  <li key={c.path}>
+                  <li key={c.path} role="presentation">
                     <button
                       type="button"
+                      id={optionId(listId, c.path)}
                       role="option"
                       aria-selected={active}
+                      tabIndex={active ? 0 : -1}
                       className={`changes-panel__file-row${active ? " changes-panel__file-row--active" : ""}`}
                       onClick={() => selectFile(c.path)}
-                      title={c.path}
+                      onKeyDown={handleListKeyDown}
+                      title={c.path || "(unnamed path)"}
                     >
-                      <span className="changes-badge" data-status={c.status}>
-                        {c.status}
+                      <span className="changes-badge" data-status={status}>
+                        {status}
                       </span>
-                      <span className="mono changes-path">
-                        {shortPath(c.path)}
-                      </span>
+                      <span className="mono changes-path">{label}</span>
                       <span className="changes-stats">
                         <span className="diff-add">+{c.added}</span>{" "}
                         <span className="diff-del">−{c.removed}</span>
@@ -273,17 +344,23 @@ export function ChangesPanel({
               {selected ? (
                 <>
                   <div className="changes-panel__diff-header">
-                    <span className="changes-badge" data-status={selected.status}>
-                      {selected.status}
+                    <span
+                      className="changes-badge"
+                      data-status={displayChangeStatus(selected.status)}
+                    >
+                      {displayChangeStatus(selected.status)}
                     </span>
-                    <span className="mono changes-panel__diff-path" title={selected.path}>
-                      {selected.path}
+                    <span
+                      className="mono changes-panel__diff-path"
+                      title={selected.path || undefined}
+                    >
+                      {displayChangePath(selected.path, true)}
                     </span>
                   </div>
                   <pre className="changes-panel__diff-body mono" tabIndex={0}>
                     {shownLines.length === 0 ? (
                       <span className="changes-diff-line changes-diff-line--meta">
-                        (empty diff)
+                        No line changes in this file
                       </span>
                     ) : (
                       shownLines.map((line, i) => {

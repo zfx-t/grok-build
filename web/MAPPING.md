@@ -122,7 +122,20 @@ deps):
 UI shows “Show earlier (K)” when `items.length > WINDOW`. Not a true virtual
 DOM list; enough for phone dogfood without jank on typical transcripts.
 
-## Session changes (PR-UI-4 / 4b)
+## Shell layout (OpenCode-style, v0.4)
+
+| Region | Component | Notes |
+|--------|-----------|--------|
+| StatusBar | `shell/StatusBar.tsx` | Connection fold, cwd, Changes + Settings toggles |
+| SessionRail | `shell/SessionRail.tsx` | List / pair / cwd / connect |
+| MainColumn | `Transcript` + `Composer` | OpenCode-simple chat; empty CTAs via `emptySlot` |
+| Changes | `ChangesPanel.tsx` | Git-like session file overview (KD-UI-28) |
+| Slash | `SlashPalette.tsx` | `/` insert-only catalog (PR-UI-5b) |
+
+**Not present:** Inspector column, tool-JSON side panel, `--inspector-width`, or
+persisted `inspectorOpen` (legacy key is read-once into `changesOpen` only).
+
+## Session changes (PR-UI-4 / 4c / PR-UI-7)
 
 P0 aggregation (presentation only — **wire protocol unchanged**):
 
@@ -131,9 +144,17 @@ P0 aggregation (presentation only — **wire protocol unchanged**):
 2. Compute line stats (`+n` / `−m`) and attach to the tool card as `diffs`.
 3. App merges into `sessionChanges: Map<path, FileChange>` (last write wins).
 4. Edit tools may show an **open in Changes** link; `ChangesPanel` selects the path.
-5. **ChangesPanel** (PR-UI-4c / KD-UI-28): summary strip (`+total −total · N files`),
-   clickable file list (`M/A/D` + path + stats), unified mono diff viewer (green/red),
-   empty state, **Copy patch** / **Copy all**. Not Inspector — no tool JSON dump.
+5. **ChangesPanel** (PR-UI-4c / KD-UI-28 + PR-UI-7 polish):
+   - Summary strip: `+total −total · N files`
+   - File list: `M/A/D` (never blank — `?` fallback) + path label (never blank —
+     `(unnamed path)`) + per-file `+n −m`
+   - **Keyboard select:** ↑↓ wrap · Home/End · roving `tabIndex` + `aria-activedescendant`
+   - Unified mono diff viewer (green add / red del); empty body → “No line changes…”
+   - Empty session: centered copy (not a debug dump); **Copy patch** / **Copy all**
+   - **Explicitly not Inspector** — no tool JSON / WS debug / session meta
+
+Helpers: `changesListNav.ts` (labels + `nextListIndex`); patch formatters in
+`sessionUpdate.ts`.
 
 ## Transcript presentation props (KD-UI-13)
 
@@ -166,15 +187,31 @@ Helpers + unit tests: `src/components/shell/connectionVisual.ts`.
 | Pure apply / truncate / diff parse | `src/acp/sessionUpdate.ts` |
 | Unit tests | `src/acp/sessionUpdate.test.ts` |
 | Render (cards + window) | `src/components/Transcript.tsx` |
-| StatusBar / Composer / banners | `src/components/shell/*` |
+| StatusBar / Composer / banners / slash | `src/components/shell/*` |
 | Wire into SPA + `sessionChanges` | `src/App.tsx` |
 | ChangesPanel UI | `src/components/ChangesPanel.tsx` |
+| Changes list nav / labels | `src/components/changesListNav.ts` |
 | Unified patch helpers | `formatFilePatch` / `formatSessionPatch` in `sessionUpdate.ts` |
+| UI prefs (`changesOpen` only) | `src/uiPrefs.ts` |
+
+## Slash palette (PR-UI-5b)
+
+| Item | Behavior |
+|------|----------|
+| Trigger | Composer value matches `/^\/[\w-]*$/` (single slash token) |
+| Catalog | **P0 stub** in `src/components/shell/slashCommands.ts` (`/help` `/review` `/design` `/execute-plan` …) |
+| Filter | Case-insensitive prefix on command `name` |
+| Keys | ↑↓ move · Enter/Tab insert `/name ` · Esc dismiss |
+| a11y | Combobox textarea + `listbox` / `option` + `aria-activedescendant` |
+| Empty | “No matching commands” option when filter yields nothing |
+| Insert only | Browser **does not** execute skills — host agent handles `/skill` in the prompt |
+| Phase 2 | Live catalog from `available_commands_update` (not yet wired) |
 
 ## Out of scope (later PRs)
 
 - Full markdown / syntax highlight parity with TUI
-- Slash command palette (consumes `available_commands_update`) — PR-UI-5b
+- Live slash catalog from `available_commands_update` (consume host list)
 - Shared TS codegen from ACP crate
 - True virtualization (`@tanstack/virtual`) if windowing proves insufficient
 - Host `git status` / `git diff` API (P1)
+- **Inspector** (permanently cancelled — KD-UI-23′ / KD-UI-28)
