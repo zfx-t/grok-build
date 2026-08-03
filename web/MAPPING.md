@@ -130,7 +130,10 @@ P0 aggregation (presentation only — **wire protocol unchanged**):
    (`path`, `oldText?`, `newText` camelCase).
 2. Compute line stats (`+n` / `−m`) and attach to the tool card as `diffs`.
 3. App merges into `sessionChanges: Map<path, FileChange>` (last write wins).
-4. Edit tools may show an **open in Changes** link; full viewer is PR-UI-4c.
+4. Edit tools may show an **open in Changes** link; `ChangesPanel` selects the path.
+5. **ChangesPanel** (PR-UI-4c / KD-UI-28): summary strip (`+total −total · N files`),
+   clickable file list (`M/A/D` + path + stats), unified mono diff viewer (green/red),
+   empty state, **Copy patch** / **Copy all**. Not Inspector — no tool JSON dump.
 
 ## Transcript presentation props (KD-UI-13)
 
@@ -151,6 +154,8 @@ These are **UI props only** — not ACP methods or fields.
 | Unit tests | `src/acp/sessionUpdate.test.ts` |
 | Render (cards + window) | `src/components/Transcript.tsx` |
 | Wire into SPA + `sessionChanges` | `src/App.tsx` |
+| ChangesPanel UI | `src/components/ChangesPanel.tsx` |
+| Unified patch helpers | `formatFilePatch` / `formatSessionPatch` in `sessionUpdate.ts` |
 
 ## Out of scope (later PRs)
 
@@ -158,3 +163,4 @@ These are **UI props only** — not ACP methods or fields.
 - Slash command palette (consumes `available_commands_update`)
 - Shared TS codegen from ACP crate
 - True virtualization (`@tanstack/virtual`) if windowing proves insufficient
+- Host `git status` / `git diff` API (P1)

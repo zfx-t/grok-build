@@ -244,7 +244,7 @@
   flex: 0 0 auto;
 }
 
-/* ── Changes panel (placeholder shell; full UI PR-UI-4c) ────────────────── */
+/* ── Changes panel (git-like file list + diff viewer — PR-UI-4c / KD-UI-28) ─ */
 
 .changes-panel {
   display: flex;
@@ -281,8 +281,10 @@
 .changes-panel__body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
-  padding: var(--space-4);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
 }
 
 .changes-panel__empty {
@@ -292,6 +294,7 @@
   justify-content: center;
   text-align: center;
   gap: var(--space-2);
+  flex: 1 1 auto;
   min-height: 8rem;
   padding: var(--space-5) var(--space-3);
 }
@@ -305,13 +308,17 @@
 
 .changes-panel__empty .muted {
   margin: 0;
+  max-width: 18rem;
   font-size: var(--text-sm);
 }
 
 .changes-panel__summary {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .changes-panel__summary-line {
@@ -320,13 +327,38 @@
   font-family: var(--font-mono);
 }
 
+.changes-panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.changes-panel__copy-hint {
+  font-size: var(--text-xs);
+}
+
+.changes-panel__files-label {
+  margin: 0;
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
 .changes-panel__file-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 var(--space-2) var(--space-2);
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 1px;
+  max-height: 36%;
+  min-height: 4rem;
+  overflow-y: auto;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .changes-panel__file-row {
@@ -334,13 +366,29 @@
   grid-template-columns: auto 1fr auto;
   gap: 0.4rem;
   align-items: center;
+  width: 100%;
   font-size: var(--text-sm);
-  padding: 0.3rem 0.25rem;
-  border-radius: 6px;
+  font-family: inherit;
+  color: inherit;
+  text-align: left;
+  padding: 0.35rem 0.4rem;
+  min-height: var(--touch-min);
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  cursor: pointer;
 }
 
 .changes-panel__file-row:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.changes-panel__file-row--active {
+  background: var(--primary-muted);
+}
+
+.changes-panel__file-row--active:hover {
+  background: var(--primary-muted);
 }
 
 .changes-badge {
@@ -377,9 +425,83 @@
   white-space: nowrap;
 }
 
-.changes-panel__hint {
+/* Diff viewer (lower pane) */
+.changes-panel__diff {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.changes-panel__diff-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.changes-panel__diff-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.changes-panel__diff-body {
+  flex: 1 1 auto;
+  min-height: 0;
   margin: 0;
-  font-size: var(--text-xs, 0.75rem);
+  padding: var(--space-2) 0;
+  overflow: auto;
+  font-size: var(--text-xs);
+  line-height: var(--leading-code);
+  white-space: pre;
+  background: var(--bg);
+  border: none;
+  border-radius: 0;
+  color: var(--text);
+}
+
+.changes-diff-line {
+  display: block;
+  padding: 0 var(--space-3);
+  min-height: 1.25em;
+}
+
+.changes-diff-line--add {
+  color: var(--success);
+  background: var(--success-muted);
+}
+
+.changes-diff-line--del {
+  color: var(--danger);
+  background: var(--danger-muted);
+}
+
+.changes-diff-line--ctx {
+  color: var(--text-muted);
+}
+
+.changes-diff-line--meta {
+  color: var(--text-faint);
+  font-style: italic;
+}
+
+.changes-panel__show-more {
+  margin: var(--space-2) var(--space-3) var(--space-3);
+  align-self: flex-start;
+  flex-shrink: 0;
+}
+
+.changes-panel__diff-empty {
+  margin: 0;
+  padding: var(--space-4);
+  font-size: var(--text-sm);
 }
 
 .diff-add {
@@ -448,6 +570,19 @@
   color: var(--text);
   /* Touch target ≥ 44px (px token; not rem at root 14px) */
   min-height: var(--touch-min);
+  cursor: pointer;
+  font: inherit;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-sm {
+  min-height: 32px;
+  padding: 0.2rem 0.55rem;
+  font-size: var(--text-sm);
 }
 
 .btn-primary {

@@ -47,6 +47,7 @@ import type {
   RequestPermissionParams,
   SessionNotificationParams,
 } from "./acp/types";
+import { ChangesPanel } from "./components/ChangesPanel";
 import { Transcript } from "./components/Transcript";
 import "./App.css";
 
@@ -226,10 +227,12 @@ export default function App() {
   // Shell chrome (PR-UI-2): rail drawer + Changes column collapse.
   const [railOpen, setRailOpen] = useState(false);
   const [changesOpen, setChangesOpen] = useState(preferDesktopChangesOpen);
+  /** Deep-link path for ChangesPanel (from “open in Changes” on edit tools). */
+  const [changesFocusPath, setChangesFocusPath] = useState<string | null>(null);
 
   /**
    * P0 session-scoped file changes from tool content `type:diff`
-   * (Map<path, FileChange>). Feeds ChangesPanel in PR-UI-4c.
+   * (Map<path, FileChange>). Feeds ChangesPanel (PR-UI-4c).
    */
   const [sessionChanges, setSessionChanges] =
     useState<SessionChangesMap>(emptySessionChanges);
@@ -896,20 +899,13 @@ export default function App() {
   const cwdShort = shortCwd(cwd);
   const sessionShort = sessionId ? `${sessionId.slice(0, 8)}…` : null;
 
-  const changesSummary = useMemo(() => {
-    let added = 0;
-    let removed = 0;
-    for (const c of sessionChanges.values()) {
-      added += c.added;
-      removed += c.removed;
-    }
-    return { files: sessionChanges.size, added, removed };
-  }, [sessionChanges]);
-
   const handleOpenChanges = useCallback((path?: string) => {
     setChangesOpen(true);
-    // Path selection is owned by ChangesPanel (PR-UI-4c); keep for deep-link later.
-    void path;
+    if (path) setChangesFocusPath(path);
+  }, []);
+
+  const handleChangesFocusConsumed = useCallback(() => {
+    setChangesFocusPath(null);
   }, []);
 
   /** Empty-state CTAs for MainColumn → Transcript.emptySlot (KD-UI-13). */
@@ -1366,66 +1362,13 @@ export default function App() {
           </div>
         </main>
 
-        {/* Changes panel shell — full file list + diff is PR-UI-4c */}
-        <aside
-          className="changes-panel"
-          data-open={changesOpen ? "true" : "false"}
-          aria-label="Changes"
-          aria-hidden={!changesOpen}
-        >
-          <div className="changes-panel__header">
-            <h2>Changes</h2>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Collapse changes"
-              onClick={() => setChangesOpen(false)}
-            >
-              <span aria-hidden="true">×</span>
-            </button>
-          </div>
-          <div className="changes-panel__body">
-            {changesSummary.files === 0 ? (
-              <div className="changes-panel__empty">
-                <p className="changes-panel__empty-title">No file changes yet</p>
-                <p className="muted">
-                  File edits from this session will appear here.
-                </p>
-              </div>
-            ) : (
-              <div className="changes-panel__summary">
-                <p className="changes-panel__summary-line">
-                  <span className="diff-add">+{changesSummary.added}</span>{" "}
-                  <span className="diff-del">−{changesSummary.removed}</span>
-                  <span className="muted">
-                    {" "}
-                    · {changesSummary.files} file
-                    {changesSummary.files === 1 ? "" : "s"}
-                  </span>
-                </p>
-                <ul className="changes-panel__file-list">
-                  {[...sessionChanges.values()].map((c) => (
-                    <li key={c.path} className="changes-panel__file-row">
-                      <span className="changes-badge" data-status={c.status}>
-                        {c.status}
-                      </span>
-                      <span className="mono changes-path" title={c.path}>
-                        {c.path}
-                      </span>
-                      <span className="changes-stats">
-                        <span className="diff-add">+{c.added}</span>{" "}
-                        <span className="diff-del">−{c.removed}</span>
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                <p className="muted changes-panel__hint">
-                  Full diff viewer ships in ChangesPanel (next).
-                </p>
-              </div>
-            )}
-          </div>
-        </aside>
+        <ChangesPanel
+          changes={sessionChanges}
+          open={changesOpen}
+          onClose={() => setChangesOpen(false)}
+          focusPath={changesFocusPath}
+          onFocusPathConsumed={handleChangesFocusConsumed}
+        />
       </div>
 
       {activePrompt ? (
