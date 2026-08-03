@@ -117,8 +117,10 @@ web/
 |---------|----------|
 | Permission | Bottom sheet (mobile) / modal (desktop). Renders **server-provided** `options[]` only (`optionId` + `name`/`label` + `kind`). Responds with selected `optionId`. |
 | Folder trust | Sheet shows `cwd`, `workspace`, `configKinds`. Trust / Don't trust → `{ outcome: "trust" \| "reject" }`. |
-| Stop | Composer **Stop** → `session/cancel` notification. |
-| Reconnect | Unexpected WS drop → re-`initialize` → `session/load` active session (id in memory + `sessionStorage`). UI ready for PR6a drained reverse-RPCs. |
+| Stop | Composer **Stop** → `session/cancel` notification (enabled only while streaming). |
+| Reconnect | Unexpected WS drop → **ReconnectBanner** + `reconnectDelayMs` (no system countdown spam) → re-`initialize` → `session/load` active session. |
+| StatusBar | Full `ConnectionState` fold (`connecting` / `handshaking` / `ready` / `reconnecting` / `error`); global **ErrorBanner** for connection/auth errors. |
+| Empty Main | CTAs when unpaired / disconnected / no session. |
 
 ## Session list + resume (PR8)
 

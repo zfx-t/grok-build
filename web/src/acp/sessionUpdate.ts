@@ -293,9 +293,8 @@ export function countLineStats(
 }
 
 /**
- * Build unified-ish diff lines (prefixed `+`/`-`/` `).
- * When `maxLines` is set, caps output and appends a “more” marker.
- * Pass `Infinity` / omit cap for full content (ChangesPanel viewer / Copy patch).
+ * Build a compact unified-ish preview (not a full Myers patch — enough for
+ * tool card / Changes list until PR-UI-4c ships a real viewer).
  */
 export function buildDiffPreviewLines(
   oldText: string | undefined | null,
@@ -305,26 +304,24 @@ export function buildDiffPreviewLines(
   const oldLines = oldText == null ? [] : splitLines(oldText);
   const newLines = splitLines(newText);
   const out: string[] = [];
-  const capped = Number.isFinite(maxLines);
-  const limit = capped ? maxLines : Number.POSITIVE_INFINITY;
 
   if (oldLines.length === 0 && newLines.length === 0) return out;
   if (oldLines.length === 0) {
     for (const l of newLines) {
-      if (out.length >= limit) break;
+      if (out.length >= maxLines) break;
       out.push(`+${l}`);
     }
-    if (capped && newLines.length > maxLines) {
+    if (newLines.length > maxLines) {
       out.push(`… +${newLines.length - maxLines} more`);
     }
     return out;
   }
   if (newLines.length === 0) {
     for (const l of oldLines) {
-      if (out.length >= limit) break;
+      if (out.length >= maxLines) break;
       out.push(`-${l}`);
     }
-    if (capped && oldLines.length > maxLines) {
+    if (oldLines.length > maxLines) {
       out.push(`… −${oldLines.length - maxLines} more`);
     }
     return out;
@@ -333,7 +330,7 @@ export function buildDiffPreviewLines(
   // Greedy walk: equal lines as context, otherwise emit delete then insert.
   let i = 0;
   let j = 0;
-  while ((i < oldLines.length || j < newLines.length) && out.length < limit) {
+  while ((i < oldLines.length || j < newLines.length) && out.length < maxLines) {
     if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
       out.push(` ${oldLines[i]}`);
       i++;
@@ -347,10 +344,10 @@ export function buildDiffPreviewLines(
       for (let dj = 0; dj <= LOOK && j + dj < newLines.length; dj++) {
         if (di === 0 && dj === 0) continue;
         if (oldLines[i + di] === newLines[j + dj]) {
-          for (let k = 0; k < di && out.length < limit; k++) {
+          for (let k = 0; k < di && out.length < maxLines; k++) {
             out.push(`-${oldLines[i + k]}`);
           }
-          for (let k = 0; k < dj && out.length < limit; k++) {
+          for (let k = 0; k < dj && out.length < maxLines; k++) {
             out.push(`+${newLines[j + k]}`);
           }
           i += di;
@@ -366,71 +363,16 @@ export function buildDiffPreviewLines(
       out.push(`-${oldLines[i]}`);
       i++;
     }
-    if (j < newLines.length && out.length < limit) {
+    if (j < newLines.length && out.length < maxLines) {
       out.push(`+${newLines[j]}`);
       j++;
     }
   }
   const remaining = oldLines.length - i + (newLines.length - j);
-  if (capped && remaining > 0 && out.length >= maxLines) {
+  if (remaining > 0 && out.length >= maxLines) {
     out.push(`… ${remaining} more lines`);
   }
   return out;
-}
-
-/** Full unified lines for ChangesPanel viewer (no “more” truncation marker). */
-export function buildUnifiedDiffLines(
-  oldText: string | undefined | null,
-  newText: string,
-): string[] {
-  return buildDiffPreviewLines(oldText, newText, Number.POSITIVE_INFINITY);
-}
-
-/**
- * Classic unified-diff text for one file (headers + body) — for Copy patch.
- * Not a full Myers hunk header set; single `@@` block with all lines is fine for P0.
- */
-export function formatFilePatch(change: FileChange): string {
-  const path = change.path || "file";
-  const oldLabel =
-    change.status === "A" ? "/dev/null" : `a/${path}`;
-  const newLabel =
-    change.status === "D" ? "/dev/null" : `b/${path}`;
-  const body = buildUnifiedDiffLines(change.oldText, change.newText);
-  const oldCount = change.oldText == null ? 0 : splitLines(change.oldText).length;
-  const newCount = splitLines(change.newText).length;
-  const hunk =
-    body.length === 0
-      ? ""
-      : `@@ -${oldCount === 0 ? 0 : 1},${oldCount} +${newCount === 0 ? 0 : 1},${newCount} @@\n${body.join("\n")}\n`;
-  return `--- ${oldLabel}\n+++ ${newLabel}\n${hunk}`;
-}
-
-/** Concatenate patches for many files (sorted by path). */
-export function formatSessionPatch(changes: Iterable<FileChange>): string {
-  const list = [...changes].sort((a, b) => a.path.localeCompare(b.path));
-  if (list.length === 0) return "";
-  return list.map(formatFilePatch).join("\n");
-}
-
-/** Session-level +/− totals and file count for the summary strip. */
-export function summarizeSessionChanges(changes: SessionChangesMap): {
-  files: number;
-  added: number;
-  removed: number;
-} {
-  let added = 0;
-  let removed = 0;
-  for (const c of changes.values()) {
-    added += c.added;
-    removed += c.removed;
-  }
-  return { files: changes.size, added, removed };
-}
-
-/** Stable sorted list of FileChange for the file list UI. */
-export function listSessionChanges(changes: SessionChangesMap): FileChange[] {
-  return [...changes.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export function fileChangeStatus(

@@ -4,24 +4,18 @@ import {
   TOOL_OUTPUT_MAX_BYTES,
   TRANSCRIPT_WINDOW_SIZE,
   applySessionUpdate,
-  buildUnifiedDiffLines,
   countLineStats,
   createStreamCursor,
   emptySessionChanges,
   extractToolDiffs,
   extractToolOutput,
-  formatFilePatch,
-  formatSessionPatch,
-  listSessionChanges,
   mergeSessionChanges,
   parseDiffBlock,
   pushLocal,
   safeStringify,
   summarizeInput,
-  summarizeSessionChanges,
   truncateToBytes,
   windowTranscript,
-  type FileChange,
 } from "./sessionUpdate";
 
 function applyAll(
@@ -326,61 +320,6 @@ describe("diff parse + sessionChanges", () => {
     // new file (no oldText) → only additions
     expect(r.diffs![0].removed).toBe(0);
     expect(r.diffs![0].added).toBeGreaterThan(0);
-  });
-
-  it("buildUnifiedDiffLines is uncapped (full content for ChangesPanel)", () => {
-    const lines = Array.from({ length: 200 }, (_, i) => `line-${i}`).join("\n");
-    const out = buildUnifiedDiffLines(undefined, lines + "\n");
-    expect(out.length).toBe(200);
-    expect(out.every((l) => l.startsWith("+"))).toBe(true);
-  });
-
-  it("formatFilePatch / formatSessionPatch emit unified headers", () => {
-    const fc: FileChange = {
-      path: "src/a.ts",
-      status: "M",
-      added: 1,
-      removed: 1,
-      oldText: "a\n",
-      newText: "b\n",
-      lines: ["-a", "+b"],
-    };
-    const patch = formatFilePatch(fc);
-    expect(patch).toContain("--- a/src/a.ts");
-    expect(patch).toContain("+++ b/src/a.ts");
-    expect(patch).toContain("-a");
-    expect(patch).toContain("+b");
-
-    const add: FileChange = {
-      path: "new.ts",
-      status: "A",
-      added: 1,
-      removed: 0,
-      newText: "x\n",
-      lines: ["+x"],
-    };
-    const all = formatSessionPatch([add, fc]);
-    expect(all).toContain("new.ts");
-    expect(all).toContain("src/a.ts");
-    // sorted by path: new.ts before src/a.ts
-    expect(all.indexOf("new.ts")).toBeLessThan(all.indexOf("src/a.ts"));
-  });
-
-  it("summarizeSessionChanges + listSessionChanges for summary strip", () => {
-    let map = emptySessionChanges();
-    map = mergeSessionChanges(
-      map,
-      extractToolDiffs([
-        { type: "diff", path: "z.ts", oldText: "a\n", newText: "a\nb\n" },
-        { type: "diff", path: "a.ts", newText: "only\n" },
-      ]),
-      "t1",
-    );
-    const sum = summarizeSessionChanges(map);
-    expect(sum.files).toBe(2);
-    expect(sum.added).toBeGreaterThan(0);
-    const list = listSessionChanges(map);
-    expect(list.map((c) => c.path)).toEqual(["a.ts", "z.ts"]);
   });
 });
 

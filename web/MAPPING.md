@@ -130,10 +130,7 @@ P0 aggregation (presentation only — **wire protocol unchanged**):
    (`path`, `oldText?`, `newText` camelCase).
 2. Compute line stats (`+n` / `−m`) and attach to the tool card as `diffs`.
 3. App merges into `sessionChanges: Map<path, FileChange>` (last write wins).
-4. Edit tools may show an **open in Changes** link; `ChangesPanel` selects the path.
-5. **ChangesPanel** (PR-UI-4c / KD-UI-28): summary strip (`+total −total · N files`),
-   clickable file list (`M/A/D` + path + stats), unified mono diff viewer (green/red),
-   empty state, **Copy patch** / **Copy all**. Not Inspector — no tool JSON dump.
+4. Edit tools may show an **open in Changes** link; full viewer is PR-UI-4c.
 
 ## Transcript presentation props (KD-UI-13)
 
@@ -145,6 +142,19 @@ P0 aggregation (presentation only — **wire protocol unchanged**):
 
 These are **UI props only** — not ACP methods or fields.
 
+## Connection chrome (PR-UI-5)
+
+| Signal | Surface |
+|--------|---------|
+| Raw `ConnectionState` | `data-connection` on `.app-shell`; StatusBar tooltip |
+| Folded visual | `visualConnection` → StatusBar dot + label (`disconnected` / `connecting` / `handshaking` for open\|initialized / `ready` / `error` / `reconnecting`) |
+| `reconnecting` + `reconnectDelayMs` | **ReconnectBanner** primary (`Reconnecting in Ns…`); no system-transcript countdown spam |
+| Global `error` | **ErrorBanner** under StatusBar (`role="alert"`); `listError` stays in SessionRail |
+| Empty Main | CTAs: Pair → Connect → New session / Browse → soft “Message the agent…” |
+| Composer | Pinned by main-column flex; Send primary; Stop active while `streaming`; disabled when `!canChat` / `busy` / `reconnecting` |
+
+Helpers + unit tests: `src/components/shell/connectionVisual.ts`.
+
 ## Implementation map
 
 | Concern | Path |
@@ -153,14 +163,12 @@ These are **UI props only** — not ACP methods or fields.
 | Pure apply / truncate / diff parse | `src/acp/sessionUpdate.ts` |
 | Unit tests | `src/acp/sessionUpdate.test.ts` |
 | Render (cards + window) | `src/components/Transcript.tsx` |
+| StatusBar / Composer / banners | `src/components/shell/*` |
 | Wire into SPA + `sessionChanges` | `src/App.tsx` |
-| ChangesPanel UI | `src/components/ChangesPanel.tsx` |
-| Unified patch helpers | `formatFilePatch` / `formatSessionPatch` in `sessionUpdate.ts` |
 
 ## Out of scope (later PRs)
 
 - Full markdown / syntax highlight parity with TUI
-- Slash command palette (consumes `available_commands_update`)
+- Slash command palette (consumes `available_commands_update`) — PR-UI-5b
 - Shared TS codegen from ACP crate
 - True virtualization (`@tanstack/virtual`) if windowing proves insufficient
-- Host `git status` / `git diff` API (P1)
