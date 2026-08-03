@@ -99,6 +99,12 @@ web/
       client.ts                # WebSocket JSON-RPC client (+ listSessions)
     components/
       Transcript.tsx           # windowed list, tool/thought/unsupported cards
+      shell/
+        Composer.tsx           # sticky composer + SlashPalette integration
+        SlashPalette.tsx       # / command listbox (insert-only)
+        slashCommands.ts       # stub catalog + pure filter helpers
+        StatusBar.tsx
+        …
     App.tsx                    # connect, session list, resume, chat, sheets
     main.tsx
   dist/                        # vite build output (served by host)
@@ -121,6 +127,7 @@ web/
 | Reconnect | Unexpected WS drop → **ReconnectBanner** + `reconnectDelayMs` (no system countdown spam) → re-`initialize` → `session/load` active session. |
 | StatusBar | Full `ConnectionState` fold (`connecting` / `handshaking` / `ready` / `reconnecting` / `error`); global **ErrorBanner** for connection/auth errors. |
 | Empty Main | CTAs when unpaired / disconnected / no session. |
+| SlashPalette | Type `/` in composer → filter stub skills/commands · ↑↓ · Enter/Tab inserts `/name ` · Esc closes. Insert only (no browser skill execution). |
 
 ## Session list + resume (PR8)
 

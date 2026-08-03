@@ -166,9 +166,21 @@ Helpers + unit tests: `src/components/shell/connectionVisual.ts`.
 | StatusBar / Composer / banners | `src/components/shell/*` |
 | Wire into SPA + `sessionChanges` | `src/App.tsx` |
 
+## Slash palette (PR-UI-5b)
+
+| Item | Behavior |
+|------|----------|
+| Trigger | Composer value matches `/^\/[\w-]*$/` (single slash token) |
+| Catalog | **P0 stub** in `src/components/shell/slashCommands.ts` (`/help` `/review` `/design` `/execute-plan` …) |
+| Filter | Case-insensitive prefix on command `name` |
+| Keys | ↑↓ move · Enter/Tab insert `/name ` · Esc dismiss |
+| a11y | Combobox textarea + `listbox` / `option` + `aria-activedescendant` |
+| Insert only | Browser **does not** execute skills — host agent handles `/skill` in the prompt |
+| Phase 2 | Live catalog from `available_commands_update` (not yet wired) |
+
 ## Out of scope (later PRs)
 
 - Full markdown / syntax highlight parity with TUI
-- Slash command palette (consumes `available_commands_update`) — PR-UI-5b
+- Live slash catalog from `available_commands_update` (consume host list)
 - Shared TS codegen from ACP crate
 - True virtualization (`@tanstack/virtual`) if windowing proves insufficient

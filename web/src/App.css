@@ -1408,6 +1408,103 @@
   flex-shrink: 0;
 }
 
+/* Anchor for floating SlashPalette above the input row */
+.composer__input-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* ── SlashPalette (PR-UI-5b) ────────────────────────────────────────────── */
+.slash-palette {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: var(--space-1);
+  max-height: min(16rem, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  margin-left: 0;
+  margin-right: 0;
+  margin-top: 0;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  z-index: var(--z-toast);
+}
+
+.slash-palette__item-wrap {
+  margin: 0;
+  padding: 0;
+}
+
+.slash-palette__item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: var(--space-2) var(--space-3);
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.slash-palette__item:hover,
+.slash-palette__item[data-active="true"] {
+  background: var(--primary-muted);
+}
+
+.slash-palette__item[data-active="true"] {
+  outline: 1px solid color-mix(in srgb, var(--primary) 35%, transparent);
+}
+
+.slash-palette__name {
+  flex: 0 0 auto;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--primary);
+  white-space: nowrap;
+}
+
+.slash-palette__slash {
+  color: var(--text-muted);
+}
+
+.slash-palette__match {
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, var(--primary) 60%, transparent);
+}
+
+.slash-palette__desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.slash-palette__empty {
+  padding: var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
 .composer__context {
   display: flex;
   flex-wrap: wrap;
