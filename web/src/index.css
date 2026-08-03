@@ -139,10 +139,13 @@
   --radius-xl: 12px;
   --radius-full: 999px;
 
-  /* ── Layout chrome ────────────────────────────────────────────────────── */
+  /* ── Layout chrome (PR-UI-2 shell grid) ───────────────────────────────── */
   --bar-height: 40px;
-  --rail-width: 260px;
-  --inspector-width: 340px;
+  /* Desktop ≥1280: SessionRail ~200px | main 1fr | Changes 340–400px */
+  --rail-width: 200px;
+  --changes-width: 360px;
+  /* Legacy alias — Changes replaced Inspector (v0.4 KD-UI-28) */
+  --inspector-width: var(--changes-width);
   --composer-min-h: 44px;
 
   /* ── Touch — always px; never derive from rem at root 14px ─────────────── */

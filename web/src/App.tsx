@@ -142,6 +142,46 @@ function formatActivity(iso: string | null): string {
   }
 }
 
+/** Fold ConnectionState (+ reconnecting) into StatusBar visual labels. */
+function visualConnection(
+  state: ConnectionState,
+  reconnecting: boolean,
+): "disconnected" | "connecting" | "ready" | "reconnecting" | "error" {
+  if (reconnecting) return "reconnecting";
+  if (state === "error") return "error";
+  if (state === "ready") return "ready";
+  if (state === "disconnected") return "disconnected";
+  // connecting | open | initialized
+  return "connecting";
+}
+
+function visualConnectionLabel(
+  visual: ReturnType<typeof visualConnection>,
+  state: ConnectionState,
+): string {
+  if (visual === "reconnecting") return "reconnecting";
+  if (visual === "connecting") {
+    if (state === "open" || state === "initialized") return "handshaking";
+    return "connecting";
+  }
+  return visual;
+}
+
+/** Short path for StatusBar cwd chip (last 1–2 segments). */
+function shortCwd(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return "—";
+  const parts = trimmed.replace(/\/+$/, "").split("/").filter(Boolean);
+  if (parts.length === 0) return trimmed;
+  if (parts.length === 1) return `/${parts[0]}`;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+function preferDesktopChangesOpen(): boolean {
+  if (typeof window === "undefined") return true;
+  return window.matchMedia("(min-width: 1280px)").matches;
+}
+
 export default function App() {
   const prefs = useMemo(() => loadPrefs(), []);
   /**
@@ -172,8 +212,13 @@ export default function App() {
   const [listError, setListError] = useState<string | null>(null);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
 
+  // Shell chrome (PR-UI-2): rail drawer + Changes column collapse.
+  const [railOpen, setRailOpen] = useState(false);
+  const [changesOpen, setChangesOpen] = useState(preferDesktopChangesOpen);
+
   const clientRef = useRef<AcpClient | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  /** visualViewport target — outermost app shell root. */
   const appRef = useRef<HTMLDivElement | null>(null);
   const streamCursorRef = useRef<StreamCursor>(createStreamCursor());
   /** Suppress auto-reconnect after explicit Disconnect. */
@@ -207,7 +252,10 @@ export default function App() {
     wsUrlRef.current = wsUrl;
   }, [wsUrl]);
 
-  /** Keep layout height aligned with visualViewport (mobile browser chrome). */
+  /**
+   * Keep shell height aligned with visualViewport (mobile browser chrome).
+   * Bound to outermost `.app-shell` via appRef — do not move off the shell root.
+   */
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
@@ -810,295 +858,415 @@ export default function App() {
   const queueDepth = promptQueue.length;
   const paired = Boolean(ticket?.trim());
   const hasAuth = paired || Boolean(serverKey.trim());
+  const visual = visualConnection(state, reconnecting);
+  const statusLabel = visualConnectionLabel(visual, state);
+  const cwdShort = shortCwd(cwd);
+  const sessionShort = sessionId ? `${sessionId.slice(0, 8)}…` : null;
 
   return (
-    <div className="app" ref={appRef}>
-      <header className="header">
-        <div>
-          <h1>Grok Build Web</h1>
-          <div className="meta">
-            clientIdentifier=<code>{CLIENT_IDENTIFIER}</code>
-          </div>
+    <div
+      className="app-shell"
+      ref={appRef}
+      data-connection={state}
+      data-visual-connection={visual}
+      data-paired={paired ? "true" : "false"}
+      data-streaming={streaming ? "true" : "false"}
+      data-changes={changesOpen ? "on" : "off"}
+      data-rail-open={railOpen ? "true" : "false"}
+    >
+      {/* ── StatusBar (minimal chrome; full mapping in PR-UI-5) ─────────── */}
+      <header className="status-bar" role="banner">
+        <div className="status-bar__left">
+          <button
+            type="button"
+            className="icon-btn status-bar__rail-toggle"
+            aria-label={railOpen ? "Close sessions" : "Open sessions"}
+            aria-expanded={railOpen}
+            onClick={() => setRailOpen((o) => !o)}
+          >
+            <span aria-hidden="true">☰</span>
+          </button>
+          <span className="status-bar__title">Grok Build</span>
         </div>
-        <span
-          className="status-pill"
-          data-ok={connected ? "true" : "false"}
-          data-reconnect={reconnecting ? "true" : "false"}
-          data-paired={paired ? "true" : "false"}
+        <div
+          className="status-bar__center"
+          role="status"
+          aria-live="polite"
+          title={state}
         >
-          {reconnecting ? "reconnecting" : state}
-          {paired ? " · paired" : ""}
-          {sessionId ? ` · ${sessionId.slice(0, 8)}…` : ""}
-        </span>
+          <span
+            className="status-dot"
+            data-visual={visual}
+            aria-hidden="true"
+          />
+          <span className="status-label">
+            {statusLabel}
+            {paired ? " · paired" : ""}
+            {sessionShort ? ` · ${sessionShort}` : ""}
+          </span>
+        </div>
+        <div className="status-bar__right">
+          <span className="status-cwd mono" title={cwd.trim() || undefined}>
+            {cwdShort}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={changesOpen ? "Hide changes" : "Show changes"}
+            aria-pressed={changesOpen}
+            onClick={() => setChangesOpen((o) => !o)}
+          >
+            Changes
+          </button>
+          <button
+            type="button"
+            className="icon-btn status-bar__gear"
+            aria-label="Settings"
+            title="Settings (coming soon)"
+            disabled
+          >
+            <span aria-hidden="true">⚙</span>
+          </button>
+        </div>
       </header>
 
-      <section className="panel pair-panel">
-        <h2>Pair</h2>
-        <div className="form-grid">
-          {paired ? (
-            <>
-              <p className="hint pair-ok">
-                Paired with short-lived ticket (memory + HttpOnly cookie). Master
-                secret is not stored. Re-pair when the ticket expires (~5 min).
-              </p>
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={busy || pairing}
-                  onClick={() => void handleUnpair()}
-                >
-                  Unpair / logout
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
+      {/* Global banners — full-width under StatusBar */}
+      {error ? (
+        <div className="error-banner shell-banner" role="alert">
+          {error}
+        </div>
+      ) : null}
+      {reconnecting ? (
+        <div className="reconnect-banner shell-banner" aria-live="polite">
+          Reconnecting…
+        </div>
+      ) : null}
+
+      <div className="app-body">
+        {railOpen ? (
+          <button
+            type="button"
+            className="rail-backdrop"
+            aria-label="Close sessions"
+            onClick={() => setRailOpen(false)}
+          />
+        ) : null}
+
+        {/* Session rail — still in App (full extraction is PR-UI-3) */}
+        <aside
+          className="session-rail"
+          data-open={railOpen ? "true" : "false"}
+          aria-label="Sessions"
+        >
+          <section className="panel pair-panel">
+            <h2>Pair</h2>
+            <div className="form-grid">
+              {paired ? (
+                <>
+                  <p className="hint pair-ok">
+                    Paired with short-lived ticket (memory + HttpOnly cookie).
+                    Master secret is not stored. Re-pair when the ticket expires
+                    (~5 min).
+                  </p>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={busy || pairing}
+                      onClick={() => void handleUnpair()}
+                    >
+                      Unpair / logout
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="field">
+                    <label htmlFor="secret">
+                      Server secret (paste once — GROK_AGENT_SECRET)
+                    </label>
+                    <input
+                      id="secret"
+                      type="password"
+                      autoComplete="off"
+                      value={serverKey}
+                      onChange={(e) => setServerKey(e.target.value)}
+                      placeholder="serve secret"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handlePair();
+                        }
+                      }}
+                    />
+                  </div>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={pairing || busy || !serverKey.trim()}
+                      onClick={() => void handlePair()}
+                    >
+                      {pairing ? "Pairing…" : "Pair"}
+                    </button>
+                  </div>
+                  <p className="hint">
+                    Exchanges the master secret for a short-lived ticket via{" "}
+                    <code>POST /api/pair</code> (Set-Cookie HttpOnly). SPA uses{" "}
+                    <code>?ticket=</code> on WebSocket; automation may still use{" "}
+                    <code>?server-key=</code> (KD21). Secret never goes to
+                    localStorage.
+                  </p>
+                </>
+              )}
+            </div>
+          </section>
+
+          <section className="panel connect-panel">
+            <h2>Connect</h2>
+            <div className="form-grid">
               <div className="field">
-                <label htmlFor="secret">
-                  Server secret (paste once — GROK_AGENT_SECRET)
+                <label htmlFor="cwd">Session cwd (absolute path on host)</label>
+                <input
+                  id="cwd"
+                  value={cwd}
+                  onChange={(e) => setCwd(e.target.value)}
+                  placeholder="/home/you/project"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ws">
+                  WebSocket URL (optional; default same-origin <code>/ws</code>)
                 </label>
                 <input
-                  id="secret"
-                  type="password"
-                  autoComplete="off"
-                  value={serverKey}
-                  onChange={(e) => setServerKey(e.target.value)}
-                  placeholder="serve secret"
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handlePair();
-                    }
-                  }}
+                  id="ws"
+                  value={wsUrl}
+                  onChange={(e) => setWsUrl(e.target.value)}
+                  placeholder="ws://127.0.0.1:2419/ws"
                 />
               </div>
               <div className="row">
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={pairing || busy || !serverKey.trim()}
-                  onClick={() => void handlePair()}
+                  disabled={busy || !hasAuth || connected || reconnecting}
+                  onClick={() => void handleConnectOnly()}
                 >
-                  {pairing ? "Pairing…" : "Pair"}
+                  Connect
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || !hasAuth || reconnecting}
+                  onClick={() => void handleConnectNew()}
+                  title="Connect (if needed) and session/new"
+                >
+                  New session
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!connected && !reconnecting}
+                  onClick={handleDisconnect}
+                >
+                  Disconnect
                 </button>
               </div>
               <p className="hint">
-                Exchanges the master secret for a short-lived ticket via{" "}
-                <code>POST /api/pair</code> (Set-Cookie HttpOnly). SPA uses{" "}
-                <code>?ticket=</code> on WebSocket; automation may still use{" "}
-                <code>?server-key=</code> (KD21). Secret never goes to
-                localStorage.
+                Prefer <strong>Pair</strong> then Connect (ticket auth).
+                Advanced: paste secret and Connect without pairing still works
+                via master secret. Session list prefers ACP after connect; REST
+                is boot fallback. Resume uses <code>session/load</code> with{" "}
+                <code>info.id</code> + <code>info.cwd</code>. Host:{" "}
+                <code>grok web</code> / <code>agent serve --ui</code>.
               </p>
-            </>
-          )}
-        </div>
-      </section>
+            </div>
+          </section>
 
-      <section className="panel">
-        <h2>Connect</h2>
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="cwd">Session cwd (absolute path on host)</label>
-            <input
-              id="cwd"
-              value={cwd}
-              onChange={(e) => setCwd(e.target.value)}
-              placeholder="/home/you/project"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="ws">
-              WebSocket URL (optional; default same-origin <code>/ws</code>)
-            </label>
-            <input
-              id="ws"
-              value={wsUrl}
-              onChange={(e) => setWsUrl(e.target.value)}
-              placeholder="ws://127.0.0.1:2419/ws"
-            />
-          </div>
-          <div className="row">
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy || !hasAuth || connected || reconnecting}
-              onClick={() => void handleConnectOnly()}
-            >
-              Connect
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy || !hasAuth || reconnecting}
-              onClick={() => void handleConnectNew()}
-              title="Connect (if needed) and session/new"
-            >
-              New session
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={!connected && !reconnecting}
-              onClick={handleDisconnect}
-            >
-              Disconnect
-            </button>
-          </div>
-          <p className="hint">
-            Prefer <strong>Pair</strong> then Connect (ticket auth). Advanced:
-            paste secret and Connect without pairing still works via master
-            secret. Session list prefers ACP after connect; REST is boot
-            fallback. Resume uses <code>session/load</code> with{" "}
-            <code>info.id</code> + <code>info.cwd</code>. Host:{" "}
-            <code>grok web</code> / <code>agent serve --ui</code>.
-          </p>
-        </div>
-        {error ? <div className="error-banner">{error}</div> : null}
-      </section>
-
-      <section className="panel session-list-panel">
-        <div className="session-list-header">
-          <h2>Sessions</h2>
-          <div className="row">
-            <button
-              type="button"
-              className="btn"
-              disabled={listLoading || !hasAuth || busy}
-              onClick={() =>
-                void refreshSessionList(connected ? "acp" : "rest")
-              }
-            >
-              {listLoading ? "Loading…" : "Refresh list"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={
-                busy ||
-                listLoading ||
-                !selectedListId ||
-                !hasAuth ||
-                reconnecting
-              }
-              onClick={() => void handleResume()}
-            >
-              Resume selected
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy || !hasAuth || reconnecting}
-              onClick={() => void handleNewSession()}
-            >
-              New session
-            </button>
-          </div>
-        </div>
-        <p className="hint session-list-meta">
-          Source:{" "}
-          {listSource ? (
-            <>
-              <code>{listSource}</code>
-              {listVia ? (
+          <section className="panel session-list-panel">
+            <div className="session-list-header">
+              <h2>Sessions</h2>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={listLoading || !hasAuth || busy}
+                  onClick={() =>
+                    void refreshSessionList(connected ? "acp" : "rest")
+                  }
+                >
+                  {listLoading ? "Loading…" : "Refresh list"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={
+                    busy ||
+                    listLoading ||
+                    !selectedListId ||
+                    !hasAuth ||
+                    reconnecting
+                  }
+                  onClick={() => void handleResume()}
+                >
+                  Resume selected
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || !hasAuth || reconnecting}
+                  onClick={() => void handleNewSession()}
+                >
+                  New session
+                </button>
+              </div>
+            </div>
+            <p className="hint session-list-meta">
+              Source:{" "}
+              {listSource ? (
                 <>
-                  {" "}
-                  via <code>{listVia}</code>
+                  <code>{listSource}</code>
+                  {listVia ? (
+                    <>
+                      {" "}
+                      via <code>{listVia}</code>
+                    </>
+                  ) : null}
                 </>
-              ) : null}
-            </>
-          ) : (
-            <span className="muted">not loaded (REST boot or connect first)</span>
-          )}
-          {" · "}
-          id field: <code>info.id</code> (same as TUI Summary)
-        </p>
-        {listError ? <div className="error-banner">{listError}</div> : null}
-        {sessions.length === 0 && !listLoading ? (
-          <p className="muted session-list-empty">
-            No sessions listed. Use Refresh (REST before connect, ACP after),
-            or start a new session.
-          </p>
-        ) : (
-          <ul className="session-list" role="listbox" aria-label="Session list">
-            {sessions.map((s) => {
-              const id = sessionIdOf(s);
-              const selected = id === selectedListId;
-              const active = id === sessionId;
-              return (
-                <li key={id}>
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    className="session-row"
-                    data-selected={selected ? "true" : "false"}
-                    data-active={active ? "true" : "false"}
-                    onClick={() => setSelectedListId(id)}
-                    onDoubleClick={() => {
-                      void handleResume(s);
-                    }}
-                  >
-                    <div className="session-row-title">
-                      {sessionTitleOf(s)}
-                      {active ? (
-                        <span className="session-badge">active</span>
-                      ) : null}
-                    </div>
-                    <div className="session-row-meta">
-                      <span className="mono" title={id}>
-                        {id.slice(0, 12)}…
-                      </span>
-                      <span className="mono" title={sessionCwdOf(s)}>
-                        {sessionCwdOf(s)}
-                      </span>
-                      <span>{sessionMessageCountOf(s)} msgs</span>
-                      <span>{formatActivity(sessionActivityAtOf(s))}</span>
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
+              ) : (
+                <span className="muted">
+                  not loaded (REST boot or connect first)
+                </span>
+              )}
+              {" · "}
+              id field: <code>info.id</code> (same as TUI Summary)
+            </p>
+            {listError ? (
+              <div className="error-banner list-error" aria-live="polite">
+                {listError}
+              </div>
+            ) : null}
+            {sessions.length === 0 && !listLoading ? (
+              <p className="muted session-list-empty">
+                No sessions listed. Use Refresh (REST before connect, ACP after),
+                or start a new session.
+              </p>
+            ) : (
+              <ul
+                className="session-list"
+                role="listbox"
+                aria-label="Session list"
+              >
+                {sessions.map((s) => {
+                  const id = sessionIdOf(s);
+                  const selected = id === selectedListId;
+                  const active = id === sessionId;
+                  return (
+                    <li key={id}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className="session-row"
+                        data-selected={selected ? "true" : "false"}
+                        data-active={active ? "true" : "false"}
+                        onClick={() => setSelectedListId(id)}
+                        onDoubleClick={() => {
+                          void handleResume(s);
+                          setRailOpen(false);
+                        }}
+                      >
+                        <div className="session-row-title">
+                          {sessionTitleOf(s)}
+                          {active ? (
+                            <span className="session-badge">active</span>
+                          ) : null}
+                        </div>
+                        <div className="session-row-meta">
+                          <span className="mono" title={id}>
+                            {id.slice(0, 12)}…
+                          </span>
+                          <span className="mono" title={sessionCwdOf(s)}>
+                            {sessionCwdOf(s)}
+                          </span>
+                          <span>{sessionMessageCountOf(s)} msgs</span>
+                          <span>{formatActivity(sessionActivityAtOf(s))}</span>
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        </aside>
 
-      <section className="chat">
-        <div className="messages">
-          <Transcript items={messages} endRef={messagesEndRef} />
-        </div>
-        <div className="composer">
-          <textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder={canChat ? "Message the agent…" : "Connect first…"}
-            disabled={!canChat || busy}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!canChat || busy || !prompt.trim()}
-            onClick={() => void handleSend()}
-          >
-            Send
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={!canChat || !streaming}
-            onClick={handleCancel}
-            title="session/cancel"
-          >
-            Stop
-          </button>
-        </div>
-      </section>
+        {/* Main chat column */}
+        <main className="main-column" aria-label="Chat">
+          <div className="main-column__scroll messages">
+            <Transcript items={messages} endRef={messagesEndRef} />
+          </div>
+          <div className="main-column__composer composer">
+            <textarea
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder={canChat ? "Message the agent…" : "Connect first…"}
+              disabled={!canChat || busy}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!canChat || busy || !prompt.trim()}
+              onClick={() => void handleSend()}
+            >
+              Send
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!canChat || !streaming}
+              onClick={handleCancel}
+              title="session/cancel"
+            >
+              Stop
+            </button>
+          </div>
+        </main>
+
+        {/* Changes panel shell — full file list + diff is PR-UI-4c */}
+        <aside
+          className="changes-panel"
+          data-open={changesOpen ? "true" : "false"}
+          aria-label="Changes"
+          aria-hidden={!changesOpen}
+        >
+          <div className="changes-panel__header">
+            <h2>Changes</h2>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Collapse changes"
+              onClick={() => setChangesOpen(false)}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          </div>
+          <div className="changes-panel__body">
+            <div className="changes-panel__empty">
+              <p className="changes-panel__empty-title">No file changes yet</p>
+              <p className="muted">
+                File edits from this session will appear here.
+              </p>
+            </div>
+          </div>
+        </aside>
+      </div>
 
       {activePrompt ? (
         <div className="sheet-backdrop" role="presentation">

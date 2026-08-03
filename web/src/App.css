@@ -1,62 +1,318 @@
-.app {
-  display: flex;
-  flex-direction: column;
-  /* visualViewport JS may override height on mobile browsers */
+/* ── App shell grid (PR-UI-2 / v0.4 layout skeleton) ───────────────────────
+ * Desktop ≥1280: SessionRail | Main | Changes
+ * <1280: rail drawer; Changes collapses (toggle / right drawer)
+ * visualViewport JS may override height on .app-shell (mobile chrome)
+ * ───────────────────────────────────────────────────────────────────────── */
+
+.app-shell {
+  display: grid;
+  /* Named tracks: empty auto rows collapse to 0 when banners are absent.
+   * Body is pinned to the 1fr track so main chat always fills remaining height. */
+  grid-template-rows:
+    [bar] var(--bar-height)
+    [err] auto
+    [rec] auto
+    [body] minmax(0, 1fr);
   height: 100%;
   height: 100dvh;
-  max-width: 52rem;
-  margin: 0 auto;
-  padding: 0 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
-  overflow-x: hidden;
-  overflow-y: auto;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg);
 }
 
-.header {
+/* ── StatusBar ──────────────────────────────────────────────────────────── */
+
+.status-bar {
+  grid-row: bar;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: 1rem 0 0.75rem;
+  gap: var(--space-3);
+  height: var(--bar-height);
+  min-height: var(--bar-height);
+  padding: 0 var(--space-3);
+  padding-left: max(var(--space-3), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--space-3), env(safe-area-inset-right, 0px));
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  z-index: var(--z-bar);
+  flex-shrink: 0;
+}
+
+.status-bar__left,
+.status-bar__center,
+.status-bar__right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.status-bar__left {
+  flex: 0 1 auto;
+}
+
+.status-bar__center {
+  flex: 1 1 auto;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.status-bar__right {
+  flex: 0 1 auto;
+  justify-content: flex-end;
+}
+
+.status-bar__title {
+  font-size: var(--text-title);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.status-dot[data-visual="ready"] {
+  background: var(--success);
+}
+
+.status-dot[data-visual="connecting"],
+.status-dot[data-visual="reconnecting"] {
+  background: var(--tool);
+}
+
+.status-dot[data-visual="error"] {
+  background: var(--danger);
+}
+
+.status-dot[data-visual="disconnected"] {
+  background: var(--text-muted);
+}
+
+.status-label {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-cwd {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
+  padding: 0.35rem 0.55rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--text-sm);
+  flex-shrink: 0;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--bg-muted);
+}
+
+.icon-btn[aria-pressed="true"] {
+  border-color: var(--primary-dim);
+  color: var(--primary);
+  background: var(--primary-muted);
+}
+
+/* Desktop: rail is always visible — hide hamburger */
+@media (min-width: 1280px) {
+  .status-bar__rail-toggle {
+    display: none;
+  }
+}
+
+/* ── Global banners ─────────────────────────────────────────────────────── */
+
+.shell-banner {
+  margin: 0;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  flex-shrink: 0;
+}
+
+.error-banner.shell-banner {
+  grid-row: err;
+  margin-top: 0;
+  border-top: none;
+  border-bottom: 1px solid var(--danger);
+}
+
+.reconnect-banner {
+  grid-row: rec;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--tool);
+  background: var(--tool-muted);
+  color: var(--tool);
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+/* ── Body: rail | main | changes ────────────────────────────────────────── */
+
+.app-body {
+  /* Always own the 1fr track — do not auto-place onto empty banner rows */
+  grid-row: body;
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr) var(--changes-width);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-shell[data-changes="off"] .app-body {
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+}
+
+.rail-backdrop {
+  display: none;
+}
+
+/* ── Session rail ───────────────────────────────────────────────────────── */
+
+.session-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--space-2);
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+  z-index: var(--z-rail);
+}
+
+.session-rail .panel {
+  margin-top: 0;
+  flex-shrink: 0;
+}
+
+.session-rail .session-list-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── Main column ────────────────────────────────────────────────────────── */
+
+.main-column {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.main-column__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.main-column__composer {
+  flex: 0 0 auto;
+}
+
+/* ── Changes panel (placeholder shell; full UI PR-UI-4c) ────────────────── */
+
+.changes-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.app-shell[data-changes="off"] .changes-panel {
+  display: none;
+}
+
+.changes-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: var(--bar-height);
+  min-height: var(--bar-height);
+  padding: 0 var(--space-3);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
-.header h1 {
+.changes-panel__header h2 {
   margin: 0;
-  font-size: 1.15rem;
+  font-size: var(--text-title);
   font-weight: 600;
 }
 
-.header .meta {
-  color: var(--text-muted);
-  font-size: 0.8rem;
+.changes-panel__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-4);
 }
 
-.status-pill {
-  display: inline-flex;
+.changes-panel__empty {
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 0.35rem;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
-  font-size: 0.75rem;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  justify-content: center;
+  text-align: center;
+  gap: var(--space-2);
+  min-height: 8rem;
+  padding: var(--space-5) var(--space-3);
 }
 
-.status-pill[data-ok="true"] {
-  color: var(--accent);
-  border-color: var(--accent-dim);
+.changes-panel__empty-title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.changes-panel__empty .muted {
+  margin: 0;
+  font-size: var(--text-sm);
 }
 
 .panel {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 1rem;
-  margin-top: 1rem;
+  border-radius: var(--radius-xl);
+  padding: var(--space-3);
 }
 
 .panel h2 {
@@ -146,16 +402,9 @@
   font-size: 0.9rem;
 }
 
-.chat {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  margin-top: 1rem;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-elevated);
-  overflow: hidden;
+.list-error {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 
 .messages {
@@ -444,11 +693,6 @@
   background: var(--bg);
 }
 
-.status-pill[data-reconnect="true"] {
-  color: var(--tool);
-  border-color: var(--tool);
-}
-
 /* ── Bottom sheet (permission / folder trust) ───────────────────────────── */
 
 .sheet-backdrop {
@@ -632,8 +876,7 @@
   border-top: 1px solid var(--border);
   background: var(--bg);
   flex-shrink: 0;
-  position: sticky;
-  bottom: 0;
+  /* Pinned by main-column flex — not sticky inside another scroll parent */
 }
 
 .composer textarea {
@@ -700,7 +943,10 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 14rem;
+  /* Rail fills remaining height; no fixed 14rem cap */
+  flex: 1 1 auto;
+  min-height: 6rem;
+  max-height: none;
   overflow-y: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -731,29 +977,85 @@
   min-height: var(--touch-min);
 }
 
-/* Mobile: scrollable stack; keep chat/composer usable */
+/* ── Responsive: tablet / phone (<1280) ─────────────────────────────────── */
+
+@media (max-width: 1279px) {
+  .app-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell[data-changes="off"] .app-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .session-rail {
+    position: fixed;
+    inset: 0 auto 0 0;
+    /* Drawer wider than pinned rail so pair/connect forms remain usable */
+    width: min(20rem, 88vw);
+    height: 100%;
+    transform: translateX(-100%);
+    transition: transform var(--duration-normal) var(--ease-out);
+    z-index: var(--z-drawer);
+    border-right: 1px solid var(--border);
+    box-shadow: none;
+  }
+
+  .session-rail[data-open="true"] {
+    transform: translateX(0);
+    box-shadow: 8px 0 24px rgba(0, 0, 0, 0.35);
+  }
+
+  .rail-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-drawer) - 1);
+    border: none;
+    padding: 0;
+    margin: 0;
+    background: var(--overlay);
+    cursor: pointer;
+  }
+
+  /* Changes as right drawer when open (phone tab/sheet later — stub OK) */
+  .changes-panel {
+    position: fixed;
+    inset: 0 0 0 auto;
+    width: min(var(--changes-width), 92vw);
+    height: 100%;
+    z-index: var(--z-drawer);
+    border-left: 1px solid var(--border);
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35);
+  }
+
+  .app-shell[data-changes="off"] .changes-panel {
+    display: none;
+  }
+
+  .status-cwd {
+    max-width: 7rem;
+  }
+}
+
 @media (max-width: 639px) {
-  .app {
-    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
-    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
-  }
-
   .panel {
-    margin-top: 0.75rem;
-    padding: 0.85rem;
+    padding: 0.75rem;
   }
 
-  .session-list {
-    max-height: 11rem;
+  .status-bar__title {
+    font-size: var(--text-base);
   }
 
-  .chat {
-    /* Prefer chat taking remaining viewport under panels */
-    min-height: 12rem;
+  .status-bar__right .icon-btn:not(.status-bar__gear) {
+    font-size: var(--text-xs);
+    padding: 0.3rem 0.4rem;
   }
+}
 
-  .header h1 {
-    font-size: 1.05rem;
+@media (prefers-reduced-motion: reduce) {
+  .session-rail {
+    transition: none;
   }
 }
 
