@@ -18,6 +18,42 @@ const INPUT_SUMMARY_CHARS = 280;
 
 // ── Transcript item model ──────────────────────────────────────────────────
 
+/** Structured view of ACP tool content `type: "diff"` (wire camelCase). */
+export interface ToolDiffView {
+  path: string;
+  oldText?: string;
+  newText: string;
+  /** Lines added vs old (LCS-based). */
+  added: number;
+  /** Lines removed vs old (LCS-based). */
+  removed: number;
+  /**
+   * Compact unified-ish preview lines (prefixed `+`/`-`/` `), capped for UI.
+   * Full content lives in oldText/newText for ChangesPanel (PR-UI-4c).
+   */
+  lines: string[];
+}
+
+/**
+ * Session-scoped file change (P0: aggregated from tool `type:diff` content).
+ * Feeds ChangesPanel; Map key is `path`.
+ */
+export interface FileChange {
+  path: string;
+  /** M modified · A added · D deleted */
+  status: "M" | "A" | "D";
+  added: number;
+  removed: number;
+  oldText?: string;
+  newText: string;
+  /** Unified-ish preview lines (capped). */
+  lines: string[];
+  /** Last tool call that updated this path. */
+  toolCallId?: string;
+}
+
+export type SessionChangesMap = Map<string, FileChange>;
+
 export interface ToolCardState {
   toolCallId: string;
   title: string;
@@ -30,6 +66,8 @@ export interface ToolCardState {
   /** True when output was cut at TOOL_OUTPUT_MAX_BYTES. */
   truncated: boolean;
   locations: Array<{ path?: string; line?: number }>;
+  /** Parsed `type: "diff"` blocks from tool content (if any). */
+  diffs: ToolDiffView[];
 }
 
 export interface PlanEntryView {
@@ -43,6 +81,11 @@ export type TextRoleItem = {
   role: "user" | "agent" | "thought" | "system" | "permission" | "trust";
   text: string;
   resolved?: boolean;
+  /**
+   * Thought only: true while `agent_thought_chunk` stream is open.
+   * UI expands while streaming; collapses when the stream ends.
+   */
+  streaming?: boolean;
 };
 
 export type ToolRoleItem = { id: string; role: "tool"; tool: ToolCardState };
@@ -86,6 +129,35 @@ export function createStreamCursor(): StreamCursor {
 export function breakTextStreams(cursor: StreamCursor): void {
   cursor.agentId = null;
   cursor.thoughtId = null;
+}
+
+/**
+ * Mark the open thought item as no longer streaming (collapsed default).
+ * Call whenever the thought stream cursor is cleared or a turn ends.
+ */
+export function endThoughtStreaming(
+  items: TranscriptItem[],
+  thoughtId: string | null | undefined,
+): TranscriptItem[] {
+  if (!thoughtId) return items;
+  let changed = false;
+  const next = items.map((m) => {
+    if (m.id !== thoughtId || m.role !== "thought" || !m.streaming) return m;
+    changed = true;
+    return { ...m, streaming: false };
+  });
+  return changed ? next : items;
+}
+
+/** End streaming on every thought item (turn complete / cancel safety). */
+export function endAllThoughtStreaming(items: TranscriptItem[]): TranscriptItem[] {
+  let changed = false;
+  const next = items.map((m) => {
+    if (m.role !== "thought" || !m.streaming) return m;
+    changed = true;
+    return { ...m, streaming: false };
+  });
+  return changed ? next : items;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -161,6 +233,233 @@ export function summarizeInput(rawInput: unknown): string {
     : s;
 }
 
+/** Cap for unified preview lines stored on ToolDiffView / FileChange. */
+const DIFF_PREVIEW_MAX_LINES = 120;
+
+/**
+ * Normalize split lines: drop a single trailing empty segment from a final `\n`.
+ */
+function splitLines(text: string): string[] {
+  if (text === "") return [];
+  const lines = text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    return lines.slice(0, -1);
+  }
+  return lines;
+}
+
+/**
+ * LCS length for two string arrays (O(n·m), fine for UI-sized files).
+ * Used only to derive +n/−m stats — not a full patch.
+ */
+function lcsLength(a: string[], b: string[]): number {
+  const n = a.length;
+  const m = b.length;
+  if (n === 0 || m === 0) return 0;
+  // Rolling two rows to save memory.
+  let prev = new Array<number>(m + 1).fill(0);
+  let curr = new Array<number>(m + 1).fill(0);
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      curr[j] =
+        a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], curr[j - 1]);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+    curr.fill(0);
+  }
+  return prev[m];
+}
+
+/** Line-level +added / −removed from old vs new text. */
+export function countLineStats(
+  oldText: string | undefined | null,
+  newText: string,
+): { added: number; removed: number } {
+  const oldLines = oldText == null ? [] : splitLines(oldText);
+  const newLines = splitLines(newText);
+  if (oldLines.length === 0) {
+    return { added: newLines.length, removed: 0 };
+  }
+  if (newLines.length === 0) {
+    return { added: 0, removed: oldLines.length };
+  }
+  const lcs = lcsLength(oldLines, newLines);
+  return {
+    added: newLines.length - lcs,
+    removed: oldLines.length - lcs,
+  };
+}
+
+/**
+ * Build a compact unified-ish preview (not a full Myers patch — enough for
+ * tool card / Changes list until PR-UI-4c ships a real viewer).
+ */
+export function buildDiffPreviewLines(
+  oldText: string | undefined | null,
+  newText: string,
+  maxLines: number = DIFF_PREVIEW_MAX_LINES,
+): string[] {
+  const oldLines = oldText == null ? [] : splitLines(oldText);
+  const newLines = splitLines(newText);
+  const out: string[] = [];
+
+  if (oldLines.length === 0 && newLines.length === 0) return out;
+  if (oldLines.length === 0) {
+    for (const l of newLines) {
+      if (out.length >= maxLines) break;
+      out.push(`+${l}`);
+    }
+    if (newLines.length > maxLines) {
+      out.push(`… +${newLines.length - maxLines} more`);
+    }
+    return out;
+  }
+  if (newLines.length === 0) {
+    for (const l of oldLines) {
+      if (out.length >= maxLines) break;
+      out.push(`-${l}`);
+    }
+    if (oldLines.length > maxLines) {
+      out.push(`… −${oldLines.length - maxLines} more`);
+    }
+    return out;
+  }
+
+  // Greedy walk: equal lines as context, otherwise emit delete then insert.
+  let i = 0;
+  let j = 0;
+  while ((i < oldLines.length || j < newLines.length) && out.length < maxLines) {
+    if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
+      out.push(` ${oldLines[i]}`);
+      i++;
+      j++;
+      continue;
+    }
+    // Look ahead a few lines for re-sync.
+    let resynced = false;
+    const LOOK = 8;
+    for (let di = 0; di <= LOOK && i + di < oldLines.length; di++) {
+      for (let dj = 0; dj <= LOOK && j + dj < newLines.length; dj++) {
+        if (di === 0 && dj === 0) continue;
+        if (oldLines[i + di] === newLines[j + dj]) {
+          for (let k = 0; k < di && out.length < maxLines; k++) {
+            out.push(`-${oldLines[i + k]}`);
+          }
+          for (let k = 0; k < dj && out.length < maxLines; k++) {
+            out.push(`+${newLines[j + k]}`);
+          }
+          i += di;
+          j += dj;
+          resynced = true;
+          break;
+        }
+      }
+      if (resynced) break;
+    }
+    if (resynced) continue;
+    if (i < oldLines.length) {
+      out.push(`-${oldLines[i]}`);
+      i++;
+    }
+    if (j < newLines.length && out.length < maxLines) {
+      out.push(`+${newLines[j]}`);
+      j++;
+    }
+  }
+  const remaining = oldLines.length - i + (newLines.length - j);
+  if (remaining > 0 && out.length >= maxLines) {
+    out.push(`… ${remaining} more lines`);
+  }
+  return out;
+}
+
+export function fileChangeStatus(
+  oldText: string | undefined | null,
+  newText: string,
+): "M" | "A" | "D" {
+  const noOld = oldText == null || oldText === "";
+  const noNew = newText === "";
+  if (noOld && !noNew) return "A";
+  if (!noOld && noNew) return "D";
+  return "M";
+}
+
+/**
+ * Parse a single ACP ToolCallContent block with `type: "diff"`.
+ * Wire fields: path, oldText?, newText (camelCase).
+ */
+export function parseDiffBlock(block: unknown): ToolDiffView | null {
+  if (!block || typeof block !== "object") return null;
+  const b = block as Record<string, unknown>;
+  if (b.type !== "diff") return null;
+  const path =
+    typeof b.path === "string"
+      ? b.path
+      : b.path != null
+        ? String(b.path)
+        : "";
+  if (!path) return null;
+  const newText =
+    typeof b.newText === "string"
+      ? b.newText
+      : typeof (b as { new_text?: unknown }).new_text === "string"
+        ? ((b as { new_text: string }).new_text)
+        : "";
+  let oldText: string | undefined;
+  if (typeof b.oldText === "string") oldText = b.oldText;
+  else if (typeof (b as { old_text?: unknown }).old_text === "string") {
+    oldText = (b as { old_text: string }).old_text;
+  } else if (b.oldText === null || (b as { old_text?: unknown }).old_text === null) {
+    oldText = undefined;
+  }
+  const { added, removed } = countLineStats(oldText, newText);
+  const lines = buildDiffPreviewLines(oldText, newText);
+  return { path, oldText, newText, added, removed, lines };
+}
+
+/** Extract all `type:diff` blocks from a tool update's content array. */
+export function extractToolDiffs(content: unknown): ToolDiffView[] {
+  if (!Array.isArray(content)) return [];
+  const out: ToolDiffView[] = [];
+  for (const block of content) {
+    const d = parseDiffBlock(block);
+    if (d) out.push(d);
+  }
+  return out;
+}
+
+/**
+ * Merge tool diffs into session-scoped Map<path, FileChange>.
+ * Last write wins for content; stats recomputed from latest old/new.
+ */
+export function mergeSessionChanges(
+  prev: SessionChangesMap,
+  diffs: ToolDiffView[],
+  toolCallId?: string,
+): SessionChangesMap {
+  if (diffs.length === 0) return prev;
+  const next = new Map(prev);
+  for (const d of diffs) {
+    next.set(d.path, {
+      path: d.path,
+      status: fileChangeStatus(d.oldText, d.newText),
+      added: d.added,
+      removed: d.removed,
+      oldText: d.oldText,
+      newText: d.newText,
+      lines: d.lines,
+      toolCallId,
+    });
+  }
+  return next;
+}
+
+export function emptySessionChanges(): SessionChangesMap {
+  return new Map();
+}
+
 /** Prefer rawOutput; else join text content blocks; then stringify content. */
 export function extractToolOutput(update: {
   rawOutput?: unknown;
@@ -187,7 +486,17 @@ export function extractToolOutput(update: {
         if (t) parts.push(t);
         else parts.push(safeStringify(b.content));
       } else if (b.type === "diff") {
-        parts.push(safeStringify(b, 2));
+        const parsed = parseDiffBlock(b);
+        if (parsed) {
+          parts.push(
+            `diff ${parsed.path} (+${parsed.added} −${parsed.removed})`,
+          );
+          if (parsed.lines.length > 0) {
+            parts.push(parsed.lines.slice(0, 40).join("\n"));
+          }
+        } else {
+          parts.push(safeStringify(b, 2));
+        }
       } else if (typeof b.text === "string") {
         parts.push(b.text);
       } else {
@@ -263,6 +572,11 @@ export interface ApplyResult {
   cursor: StreamCursor;
   /** Id of the item that was created or last mutated (for scroll). */
   touchedId?: string;
+  /**
+   * Structured diffs extracted from this update (tool content `type:diff`).
+   * App merges into `sessionChanges` Map — presentation only; wire unchanged.
+   */
+  diffs?: ToolDiffView[];
 }
 
 /**
@@ -338,9 +652,11 @@ function applySessionUpdateInner(
     }
 
     if (kind === "agent_message_chunk") {
+      // Closing a thought stream collapses the thought card.
+      let base = endThoughtStreaming(items, cursor.thoughtId);
       cursor.thoughtId = null;
       if (cursor.agentId) {
-        const next = items.map((m) =>
+        const next = base.map((m) =>
           m.id === cursor.agentId && m.role === "agent"
             ? { ...m, text: m.text + chunk }
             : m,
@@ -350,7 +666,7 @@ function applySessionUpdateInner(
       const id = uid();
       cursor.agentId = id;
       return {
-        items: [...items, { id, role: "agent", text: chunk }],
+        items: [...base, { id, role: "agent", text: chunk }],
         cursor,
         touchedId: id,
       };
@@ -361,7 +677,7 @@ function applySessionUpdateInner(
       if (cursor.thoughtId) {
         const next = items.map((m) =>
           m.id === cursor.thoughtId && m.role === "thought"
-            ? { ...m, text: m.text + chunk }
+            ? { ...m, text: m.text + chunk, streaming: true }
             : m,
         );
         return { items: next, cursor, touchedId: cursor.thoughtId };
@@ -369,7 +685,10 @@ function applySessionUpdateInner(
       const id = uid();
       cursor.thoughtId = id;
       return {
-        items: [...items, { id, role: "thought", text: chunk }],
+        items: [
+          ...items,
+          { id, role: "thought", text: chunk, streaming: true },
+        ],
         cursor,
         touchedId: id,
       };
@@ -380,28 +699,33 @@ function applySessionUpdateInner(
       cursor.skipUserEcho = false;
       return { items, cursor };
     }
-    breakTextStreams(cursor);
-    const id = uid();
-    return {
-      items: [...items, { id, role: "user", text: chunk }],
-      cursor,
-      touchedId: id,
-    };
+    {
+      const base = endThoughtStreaming(items, cursor.thoughtId);
+      breakTextStreams(cursor);
+      const id = uid();
+      return {
+        items: [...base, { id, role: "user", text: chunk }],
+        cursor,
+        touchedId: id,
+      };
+    }
   }
 
   // ── tool_call / tool_call_update ───────────────────────────────────────
   if (kind === "tool_call" || kind === "tool_call_update") {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
     breakTextStreams(cursor);
-    return applyToolUpdate(items, rec, cursor, kind);
+    return applyToolUpdate(base, rec, cursor, kind);
   }
 
   // ── plan ───────────────────────────────────────────────────────────────
   if (kind === "plan") {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
     breakTextStreams(cursor);
     const id = uid();
     const entries = parsePlanEntries(rec.entries);
     return {
-      items: [...items, { id, role: "plan", entries }],
+      items: [...base, { id, role: "plan", entries }],
       cursor,
       touchedId: id,
     };
@@ -409,6 +733,7 @@ function applySessionUpdateInner(
 
   // ── available_commands_update ──────────────────────────────────────────
   if (kind === "available_commands_update") {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
     breakTextStreams(cursor);
     const cmds = Array.isArray(rec.availableCommands)
       ? (rec.availableCommands as unknown[])
@@ -422,7 +747,7 @@ function applySessionUpdateInner(
       : [];
     const id = uid();
     return {
-      items: [...items, { id, role: "commands", commands: cmds }],
+      items: [...base, { id, role: "commands", commands: cmds }],
       cursor,
       touchedId: id,
     };
@@ -430,6 +755,7 @@ function applySessionUpdateInner(
 
   // ── current_mode_update ────────────────────────────────────────────────
   if (kind === "current_mode_update") {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
     breakTextStreams(cursor);
     const modeId =
       typeof rec.currentModeId === "string"
@@ -437,7 +763,7 @@ function applySessionUpdateInner(
         : safeStringify(rec.currentModeId ?? "");
     const id = uid();
     return {
-      items: [...items, { id, role: "mode", modeId }],
+      items: [...base, { id, role: "mode", modeId }],
       cursor,
       touchedId: id,
     };
@@ -445,12 +771,13 @@ function applySessionUpdateInner(
 
   // ── config_option_update ───────────────────────────────────────────────
   if (kind === "config_option_update") {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
     breakTextStreams(cursor);
     const n = Array.isArray(rec.configOptions) ? rec.configOptions.length : 0;
     const id = uid();
     return {
       items: [
-        ...items,
+        ...base,
         {
           id,
           role: "system",
@@ -464,6 +791,7 @@ function applySessionUpdateInner(
 
   // ── session_info_update ────────────────────────────────────────────────
   if (kind === "session_info_update") {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
     breakTextStreams(cursor);
     const title =
       typeof rec.title === "string"
@@ -474,7 +802,7 @@ function applySessionUpdateInner(
     const id = uid();
     return {
       items: [
-        ...items,
+        ...base,
         {
           id,
           role: "system",
@@ -489,21 +817,24 @@ function applySessionUpdateInner(
   }
 
   // ── unknown / XAI extension ────────────────────────────────────────────
-  breakTextStreams(cursor);
-  const id = uid();
-  return {
-    items: [
-      ...items,
-      {
-        id,
-        role: "unsupported",
-        sessionUpdate: kind,
-        rawJson: safeStringify(update, 2),
-      },
-    ],
-    cursor,
-    touchedId: id,
-  };
+  {
+    const base = endThoughtStreaming(items, cursor.thoughtId);
+    breakTextStreams(cursor);
+    const id = uid();
+    return {
+      items: [
+        ...base,
+        {
+          id,
+          role: "unsupported",
+          sessionUpdate: kind,
+          rawJson: safeStringify(update, 2),
+        },
+      ],
+      cursor,
+      touchedId: id,
+    };
+  }
 }
 
 function applyToolUpdate(
@@ -541,11 +872,23 @@ function applyToolUpdate(
   const inputSummary =
     rec.rawInput !== undefined ? summarizeInput(rec.rawInput) : undefined;
 
+  // Structured diffs from content (independent of rawOutput preference).
+  const parsedDiffs =
+    rec.content !== undefined ? extractToolDiffs(rec.content) : undefined;
+
   const existingItemId = cursor.toolItemByCallId[toolCallId];
   if (existingItemId) {
+    let emittedDiffs: ToolDiffView[] | undefined;
     const next = items.map((m) => {
       if (m.id !== existingItemId || m.role !== "tool") return m;
       const prev = m.tool;
+      const diffs =
+        parsedDiffs !== undefined && parsedDiffs.length > 0
+          ? parsedDiffs
+          : prev.diffs;
+      if (parsedDiffs && parsedDiffs.length > 0) {
+        emittedDiffs = parsedDiffs;
+      }
       const tool: ToolCardState = {
         toolCallId,
         title: typeof rec.title === "string" && rec.title ? rec.title : prev.title,
@@ -564,6 +907,7 @@ function applyToolUpdate(
         outputPreview: output ? output.text : prev.outputPreview,
         truncated: output ? output.truncated : prev.truncated,
         locations: locations !== undefined ? locations : prev.locations,
+        diffs,
       };
       // Prefer meta name on any update that carries it.
       if (
@@ -575,12 +919,18 @@ function applyToolUpdate(
       }
       return { ...m, tool };
     });
-    return { items: next, cursor, touchedId: existingItemId };
+    return {
+      items: next,
+      cursor,
+      touchedId: existingItemId,
+      diffs: emittedDiffs,
+    };
   }
 
   // Create new card (tool_call, or update that arrived first).
   const id = uid();
   cursor.toolItemByCallId[toolCallId] = id;
+  const diffs = parsedDiffs ?? [];
   const tool: ToolCardState = {
     toolCallId,
     title,
@@ -591,11 +941,13 @@ function applyToolUpdate(
     outputPreview: output?.text ?? "",
     truncated: output?.truncated ?? false,
     locations: locations ?? [],
+    diffs,
   };
   return {
     items: [...items, { id, role: "tool", tool }],
     cursor,
     touchedId: id,
+    diffs: diffs.length > 0 ? diffs : undefined,
   };
 }
 

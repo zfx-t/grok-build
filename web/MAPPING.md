@@ -16,9 +16,9 @@ reducer **semantics** but does **not** import pager `pub(crate)` types.
 |---------------------|------------|--------|
 | `user_message_chunk` | User bubble (stream append) | Host may echo the local prompt; SPA skips one echo when it already rendered the user row. |
 | `agent_message_chunk` | Agent bubble (stream append) | Closes open thought stream. Chunks coalesce into one bubble until another update kind breaks the stream. |
-| `agent_thought_chunk` | Collapsible **thinking** card | Collapsed by default after stream ends; expanded while streaming. |
-| `tool_call` | **Tool card** (create / replace) | Keyed by `toolCallId`. Shows title, status, kind/name, input summary. |
-| `tool_call_update` | **Tool card** (merge) | Same `toolCallId`. Updates status, content, `rawOutput` / `rawInput`. Large payload **truncated at 64 KiB**. |
+| `agent_thought_chunk` | Collapsible **thinking** card | Expanded while streaming (`streaming: true` on the item); **collapsed by default after stream ends**. SVG chevron. |
+| `tool_call` | **Tool card** (create / replace) | Keyed by `toolCallId`. **Compact one-line row** by default; expand for input/output. |
+| `tool_call_update` | **Tool card** (merge) | Same `toolCallId`. Updates status, content, `rawOutput` / `rawInput`. Large payload **truncated at 64 KiB**. Content `type:diff` → structured `tool.diffs` + App `sessionChanges`. |
 | `plan` | Inline plan card | Renders `entries[]` (`content`, `status`, `priority`). Full replace per ACP. |
 | `available_commands_update` | Compact system-style chip row | Slash source for Phase 2; MVP lists command names only. |
 | `current_mode_update` | System line | Shows `currentModeId`. |
@@ -44,6 +44,7 @@ unsupported card with the raw JSON payload.
 | `status` | `pending` / `in_progress` / `completed` / `failed` (and future tokens) |
 | `rawInput` | Input summary (compact JSON / string, short) |
 | `rawOutput` + `content` | Output preview, **≤ 64 KiB** UTF-8 after truncation |
+| `content[]` with `type: "diff"` | `tool.diffs[]` (`path`, `oldText?`, `newText`, `+added`/`−removed`, preview `lines`) + merge into App `sessionChanges` Map |
 | `locations[]` | Optional path chips |
 
 ### 64 KiB truncation
@@ -121,15 +122,35 @@ deps):
 UI shows “Show earlier (K)” when `items.length > WINDOW`. Not a true virtual
 DOM list; enough for phone dogfood without jank on typical transcripts.
 
+## Session changes (PR-UI-4 / 4b)
+
+P0 aggregation (presentation only — **wire protocol unchanged**):
+
+1. On `tool_call` / `tool_call_update`, parse `content` blocks with `type: "diff"`
+   (`path`, `oldText?`, `newText` camelCase).
+2. Compute line stats (`+n` / `−m`) and attach to the tool card as `diffs`.
+3. App merges into `sessionChanges: Map<path, FileChange>` (last write wins).
+4. Edit tools may show an **open in Changes** link; full viewer is PR-UI-4c.
+
+## Transcript presentation props (KD-UI-13)
+
+| Prop | Meaning |
+|------|---------|
+| `streaming?` | Show stream caret on the latest agent bubble |
+| `emptySlot?` | MainColumn empty CTAs (pair / connect / new session) |
+| `onOpenChanges?` | Optional deep-link into Changes column |
+
+These are **UI props only** — not ACP methods or fields.
+
 ## Implementation map
 
 | Concern | Path |
 |---------|------|
 | Types | `src/acp/types.ts` |
-| Pure apply / truncate | `src/acp/sessionUpdate.ts` |
+| Pure apply / truncate / diff parse | `src/acp/sessionUpdate.ts` |
 | Unit tests | `src/acp/sessionUpdate.test.ts` |
 | Render (cards + window) | `src/components/Transcript.tsx` |
-| Wire into SPA | `src/App.tsx` |
+| Wire into SPA + `sessionChanges` | `src/App.tsx` |
 
 ## Out of scope (later PRs)
 

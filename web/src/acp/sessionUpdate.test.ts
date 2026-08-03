@@ -4,8 +4,13 @@ import {
   TOOL_OUTPUT_MAX_BYTES,
   TRANSCRIPT_WINDOW_SIZE,
   applySessionUpdate,
+  countLineStats,
   createStreamCursor,
+  emptySessionChanges,
+  extractToolDiffs,
   extractToolOutput,
+  mergeSessionChanges,
+  parseDiffBlock,
   pushLocal,
   safeStringify,
   summarizeInput,
@@ -210,6 +215,155 @@ describe("applySessionUpdate — tool cards", () => {
     if (items[0].role !== "tool") return;
     expect(items[0].tool.status).toBe("failed");
     expect(items[0].tool.outputPreview).toBe("boom");
+    expect(items[0].tool.diffs).toEqual([]);
+  });
+
+  it("parses type:diff content into structured tool.diffs", () => {
+    const { items, cursor } = applyAll([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-edit",
+        title: "Edit file",
+        kind: "edit",
+        status: "completed",
+        content: [
+          {
+            type: "diff",
+            path: "src/server.rs",
+            oldText: "fn main() {}\n",
+            newText: "fn main() {\n  println!(\"hi\");\n}\n",
+          },
+        ],
+      } as SessionUpdate,
+    ]);
+    expect(items).toHaveLength(1);
+    const tool = items[0];
+    expect(tool.role).toBe("tool");
+    if (tool.role !== "tool") return;
+    expect(tool.tool.diffs).toHaveLength(1);
+    expect(tool.tool.diffs[0].path).toBe("src/server.rs");
+    expect(tool.tool.diffs[0].added).toBeGreaterThan(0);
+    expect(tool.tool.diffs[0].lines.length).toBeGreaterThan(0);
+    expect(cursor.toolItemByCallId["tc-edit"]).toBeDefined();
+  });
+});
+
+describe("diff parse + sessionChanges", () => {
+  it("parseDiffBlock reads camelCase wire fields", () => {
+    const d = parseDiffBlock({
+      type: "diff",
+      path: "a.ts",
+      oldText: "a\n",
+      newText: "a\nb\n",
+    });
+    expect(d).not.toBeNull();
+    expect(d!.path).toBe("a.ts");
+    expect(d!.added).toBe(1);
+    expect(d!.removed).toBe(0);
+  });
+
+  it("countLineStats treats missing old as pure add", () => {
+    expect(countLineStats(undefined, "x\ny\n")).toEqual({
+      added: 2,
+      removed: 0,
+    });
+  });
+
+  it("mergeSessionChanges aggregates by path (last write wins)", () => {
+    const d1 = extractToolDiffs([
+      {
+        type: "diff",
+        path: "f.rs",
+        oldText: "a\n",
+        newText: "a\nb\n",
+      },
+    ]);
+    let map = mergeSessionChanges(emptySessionChanges(), d1, "tc1");
+    expect(map.size).toBe(1);
+    expect(map.get("f.rs")?.status).toBe("M");
+    expect(map.get("f.rs")?.toolCallId).toBe("tc1");
+
+    const d2 = extractToolDiffs([
+      {
+        type: "diff",
+        path: "f.rs",
+        oldText: "a\nb\n",
+        newText: "a\nb\nc\n",
+      },
+    ]);
+    map = mergeSessionChanges(map, d2, "tc2");
+    expect(map.size).toBe(1);
+    expect(map.get("f.rs")?.toolCallId).toBe("tc2");
+    expect(map.get("f.rs")?.added).toBe(1);
+  });
+
+  it("applySessionUpdate returns diffs for sessionChanges feed", () => {
+    const cursor = createStreamCursor();
+    const r = applySessionUpdate(
+      [],
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "x",
+        kind: "edit",
+        content: [
+          {
+            type: "diff",
+            path: "new.ts",
+            newText: "export const x = 1;\n",
+          },
+        ],
+      } as SessionUpdate,
+      cursor,
+    );
+    expect(r.diffs).toBeDefined();
+    expect(r.diffs![0].path).toBe("new.ts");
+    // new file (no oldText) → only additions
+    expect(r.diffs![0].removed).toBe(0);
+    expect(r.diffs![0].added).toBeGreaterThan(0);
+  });
+});
+
+describe("thought streaming flag", () => {
+  it("marks thought streaming while chunks arrive, ends on agent message", () => {
+    let items: ReturnType<typeof applySessionUpdate>["items"] = [];
+    const cursor = createStreamCursor();
+    let r = applySessionUpdate(
+      items,
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "hmm" },
+      },
+      cursor,
+    );
+    items = r.items;
+    expect(items[0]).toMatchObject({
+      role: "thought",
+      text: "hmm",
+      streaming: true,
+    });
+
+    r = applySessionUpdate(
+      items,
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "…" },
+      },
+      cursor,
+    );
+    items = r.items;
+    expect(items[0]).toMatchObject({ streaming: true, text: "hmm…" });
+
+    r = applySessionUpdate(
+      items,
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "done" },
+      },
+      cursor,
+    );
+    items = r.items;
+    expect(items[0]).toMatchObject({ role: "thought", streaming: false });
+    expect(items[1]).toMatchObject({ role: "agent", text: "done" });
   });
 });
 
