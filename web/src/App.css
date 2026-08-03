@@ -83,7 +83,7 @@
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
-  min-height: 2.75rem;
+  min-height: var(--touch-min);
 }
 
 .pair-ok {
@@ -91,8 +91,8 @@
 }
 
 .field input:focus {
-  outline: 1px solid var(--accent-dim);
-  border-color: var(--accent-dim);
+  outline: 1px solid var(--focus-ring);
+  border-color: var(--primary-dim);
 }
 
 .row {
@@ -108,19 +108,21 @@
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  /* Touch target ≥ 44px on coarse pointers */
-  min-height: 2.75rem;
+  /* Touch target ≥ 44px (px token; not rem at root 14px) */
+  min-height: var(--touch-min);
 }
 
 .btn-primary {
-  background: var(--accent-dim);
-  border-color: var(--accent-dim);
-  color: #fff;
+  background: var(--primary-dim);
+  border-color: var(--primary-dim);
+  /* Dark text on sky fills for ≥4.5:1 (white on #0ea5e9/#38bdf8 fails AA) */
+  color: var(--color-on-primary);
   font-weight: 600;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent);
+  background: var(--primary);
+  color: var(--color-on-primary);
 }
 
 .btn-danger {
@@ -139,7 +141,7 @@
   padding: 0.6rem 0.75rem;
   border-radius: 6px;
   border: 1px solid var(--danger);
-  background: rgba(248, 81, 73, 0.1);
+  background: var(--danger-muted);
   color: var(--danger);
   font-size: 0.9rem;
 }
@@ -196,7 +198,7 @@
 
 .msg.tool .body {
   color: var(--tool);
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 0.85rem;
 }
 
@@ -287,7 +289,7 @@
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 0.78rem;
   white-space: pre-wrap;
   word-break: break-word;
@@ -306,7 +308,7 @@
 .tool-id {
   margin-top: 0.4rem;
   font-size: 0.7rem;
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 
 .chip.kind {
@@ -452,11 +454,11 @@
 .sheet-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: var(--z-sheet);
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  background: rgba(1, 4, 9, 0.55);
+  background: var(--overlay);
   padding: 0;
   animation: sheet-fade-in 0.15s ease-out;
 }
@@ -520,7 +522,7 @@
   padding: 0.7rem 0.85rem;
   text-align: left;
   font-size: 0.95rem;
-  min-height: 2.75rem; /* touch-friendly */
+  min-height: var(--touch-min); /* touch-friendly */
 }
 
 .sheet-empty-opts {
@@ -565,7 +567,7 @@
   border: 1px solid var(--border);
   background: var(--bg);
   font-size: 0.8rem;
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 
 .muted {
@@ -636,7 +638,7 @@
 
 .composer textarea {
   flex: 1;
-  min-height: 2.75rem;
+  min-height: var(--touch-min);
   max-height: 8rem;
   resize: vertical;
   padding: 0.65rem 0.75rem;
@@ -650,8 +652,8 @@
 }
 
 .composer textarea:focus {
-  outline: 1px solid var(--accent-dim);
-  border-color: var(--accent-dim);
+  outline: 1px solid var(--focus-ring);
+  border-color: var(--primary-dim);
 }
 
 .empty {
@@ -666,7 +668,7 @@
 }
 
 .mono {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 0.78rem;
 }
 
@@ -726,7 +728,7 @@
   text-align: left;
   cursor: pointer;
   font: inherit;
-  min-height: 2.75rem;
+  min-height: var(--touch-min);
 }
 
 /* Mobile: scrollable stack; keep chat/composer usable */
@@ -760,12 +762,12 @@
 }
 
 .session-row[data-selected="true"] {
-  background: rgba(88, 166, 255, 0.12);
-  box-shadow: inset 3px 0 0 var(--accent);
+  background: var(--primary-muted);
+  box-shadow: inset 3px 0 0 var(--primary);
 }
 
 .session-row[data-active="true"] .session-row-title {
-  color: var(--accent);
+  color: var(--success);
 }
 
 .session-row-title {
